@@ -1,5 +1,19 @@
 const TERMINAL_STATUSES = new Set(["succeeded", "failed"]);
 
+function readEnv(name) {
+	return typeof process !== "undefined" && process.env
+		? process.env[name]
+		: undefined;
+}
+
+function truncateBody(text, maxLength = 500) {
+	if (!text) return "";
+	const trimmed = text.trim();
+	return trimmed.length > maxLength
+		? `${trimmed.slice(0, maxLength)}...`
+		: trimmed;
+}
+
 export class BeatAPIError extends Error {
 	constructor(message, { status, code, requestId, details } = {}) {
 		super(message);
@@ -13,12 +27,14 @@ export class BeatAPIError extends Error {
 
 export class BeatAPIClient {
 	constructor({
-		apiKey = process.env.BEATAPI_API_KEY,
-		baseUrl = process.env.BEATAPI_BASE_URL || "https://api.beatapi.io",
+		apiKey = readEnv("BEATAPI_API_KEY"),
+		baseUrl = readEnv("BEATAPI_BASE_URL") || "https://api.beatapi.io",
 		fetchImpl = globalThis.fetch,
 		sleep = (milliseconds) =>
 			new Promise((resolve) => setTimeout(resolve, milliseconds)),
 		random = Math.random,
+		now = Date.now,
+		defaultTimeoutMs = 95_000,
 	} = {}) {
 		if (!apiKey) {
 			throw new Error(
@@ -34,6 +50,8 @@ export class BeatAPIClient {
 		this.fetch = fetchImpl;
 		this.sleep = sleep;
 		this.random = random;
+		this.now = now;
+		this.defaultTimeoutMs = defaultTimeoutMs;
 	}
 
 	async request(
@@ -43,7 +61,7 @@ export class BeatAPIClient {
 			body,
 			headers = {},
 			raw = false,
-			timeoutMs = 95_000,
+			timeoutMs = this.defaultTimeoutMs,
 		} = {},
 	) {
 		const requestHeaders = {
@@ -58,29 +76,78 @@ export class BeatAPIClient {
 			requestBody = JSON.stringify(body);
 		}
 
+		const effectiveTimeoutMs = Math.max(1, Math.ceil(timeoutMs));
 		const response = await this.fetch(`${this.baseUrl}${path}`, {
 			method,
 			redirect: "error",
-			signal: AbortSignal.timeout(timeoutMs),
+			signal: AbortSignal.timeout(effectiveTimeoutMs),
 			headers: requestHeaders,
 			body: requestBody,
 		});
-		const payload = await response.json().catch(() => ({}));
+
+		const rawText = await response.text();
+		let payload = null;
+		let parsedJson = false;
+		if (rawText.trim() !== "") {
+			try {
+				payload = JSON.parse(rawText);
+				parsedJson = true;
+			} catch {
+				payload = null;
+			}
+		}
 
 		if (!response.ok) {
-			const error = payload.error || {};
+			const error =
+				parsedJson && payload && typeof payload === "object" && payload.error
+					? payload.error
+					: null;
+			const snippet = truncateBody(rawText);
 			throw new BeatAPIError(
-				error.message || `BeatAPI request failed with HTTP ${response.status}.`,
+				error?.message ||
+					(snippet
+						? `BeatAPI request failed with HTTP ${response.status}: ${snippet}`
+						: `BeatAPI request failed with HTTP ${response.status}.`),
 				{
 					status: response.status,
-					code: error.code,
-					requestId: error.request_id,
-					details: error.details,
+					code: error?.code,
+					requestId: error?.request_id,
+					details:
+						error?.details !== undefined
+							? error.details
+							: !parsedJson && snippet
+								? { rawBody: snippet }
+								: undefined,
 				},
 			);
 		}
 
-		return raw ? payload : payload.data;
+		if (!parsedJson || payload === null || typeof payload !== "object") {
+			throw new BeatAPIError(
+				`BeatAPI returned a non-JSON HTTP ${response.status} response.`,
+				{
+					status: response.status,
+					code: "invalid_response",
+					details: rawText ? { rawBody: truncateBody(rawText) } : undefined,
+				},
+			);
+		}
+
+		if (raw) {
+			return payload;
+		}
+
+		if (!Object.prototype.hasOwnProperty.call(payload, "data")) {
+			throw new BeatAPIError(
+				`BeatAPI HTTP ${response.status} response is missing the required "data" envelope.`,
+				{
+					status: response.status,
+					code: "invalid_response",
+				},
+			);
+		}
+
+		return payload.data;
 	}
 
 	runCapability(request) {
@@ -101,20 +168,36 @@ export class BeatAPIClient {
 		});
 	}
 
-	createImageTask(input, { idempotencyKey } = {}) {
-		return this.request("/v1/images/tasks", {
+	async createImageTask(input, { idempotencyKey, timeoutMs } = {}) {
+		const data = await this.request("/v1/images/tasks", {
 			method: "POST",
 			body: input,
 			headers: idempotencyKey ? { "idempotency-key": idempotencyKey } : {},
+			timeoutMs,
 		});
+		if (!data || typeof data !== "object" || typeof data.id !== "string" || !data.id.trim()) {
+			throw new BeatAPIError(
+				'BeatAPI createImageTask response is missing a non-empty "data.id".',
+				{ code: "invalid_response" },
+			);
+		}
+		return data;
 	}
 
-	createVideoTask(input, { idempotencyKey } = {}) {
-		return this.request("/v1/videos/tasks", {
+	async createVideoTask(input, { idempotencyKey, timeoutMs } = {}) {
+		const data = await this.request("/v1/videos/tasks", {
 			method: "POST",
 			body: input,
 			headers: idempotencyKey ? { "idempotency-key": idempotencyKey } : {},
+			timeoutMs,
 		});
+		if (!data || typeof data !== "object" || typeof data.id !== "string" || !data.id.trim()) {
+			throw new BeatAPIError(
+				'BeatAPI createVideoTask response is missing a non-empty "data.id".',
+				{ code: "invalid_response" },
+			);
+		}
+		return data;
 	}
 
 	createMusicVideoTask(input) {
@@ -155,8 +238,10 @@ export class BeatAPIClient {
 		);
 	}
 
-	getTask(taskId) {
-		return this.request(`/v1/tasks/${encodeURIComponent(taskId)}`);
+	getTask(taskId, { timeoutMs } = {}) {
+		return this.request(`/v1/tasks/${encodeURIComponent(taskId)}`, {
+			timeoutMs,
+		});
 	}
 
 	getUsage() {
@@ -174,10 +259,47 @@ export class BeatAPIClient {
 
 	async waitForTask(
 		taskId,
-		{ intervalMs = 5_000, maxAttempts = 120, onUpdate } = {},
+		{
+			intervalMs = 5_000,
+			maxAttempts = 120,
+			timeoutMs,
+			requestTimeoutMs,
+			onUpdate,
+		} = {},
 	) {
+		if (
+			timeoutMs !== undefined &&
+			(typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0)
+		) {
+			throw new TypeError("timeoutMs must be a positive finite number.");
+		}
+
+		const deadline = timeoutMs !== undefined ? this.now() + timeoutMs : null;
+		let lastStatus = "unknown";
+
 		for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-			const task = await this.getTask(taskId);
+			let effectiveRequestTimeout = requestTimeoutMs ?? this.defaultTimeoutMs;
+			if (deadline !== null) {
+				const remaining = deadline - this.now();
+				if (remaining <= 0) {
+					throw new Error(
+						`Task ${taskId} did not finish within ${timeoutMs}ms (last status: ${lastStatus}).`,
+					);
+				}
+				effectiveRequestTimeout = Math.min(effectiveRequestTimeout, remaining);
+			}
+
+			const task = await this.getTask(taskId, {
+				timeoutMs: effectiveRequestTimeout,
+			});
+			if (!task || typeof task !== "object" || typeof task.status !== "string") {
+				throw new BeatAPIError(
+					`BeatAPI getTask response for ${taskId} is missing a valid "status" field.`,
+					{ code: "invalid_response" },
+				);
+			}
+
+			lastStatus = task.status;
 			onUpdate?.(task, attempt);
 
 			if (TERMINAL_STATUSES.has(task.status)) {
@@ -185,13 +307,32 @@ export class BeatAPIClient {
 			}
 
 			if (attempt < maxAttempts) {
-				const jitter = Math.floor(intervalMs * 0.2 * this.random());
-				await this.sleep(intervalMs + jitter);
+				const serverPollMs =
+					typeof task.poll_after_seconds === "number" &&
+					Number.isFinite(task.poll_after_seconds) &&
+					task.poll_after_seconds > 0
+						? task.poll_after_seconds * 1000
+						: null;
+				const baseDelayMs = serverPollMs ?? intervalMs;
+				const jitter = Math.floor(baseDelayMs * 0.2 * this.random());
+				let delayMs = baseDelayMs + jitter;
+
+				if (deadline !== null) {
+					const remaining = deadline - this.now();
+					if (remaining <= 0) {
+						throw new Error(
+							`Task ${taskId} did not finish within ${timeoutMs}ms (last status: ${lastStatus}).`,
+						);
+					}
+					delayMs = Math.min(delayMs, remaining);
+				}
+
+				await this.sleep(delayMs);
 			}
 		}
 
 		throw new Error(
-			`Task ${taskId} did not finish after ${maxAttempts} attempts.`,
+			`Task ${taskId} did not finish after ${maxAttempts} attempts (last status: ${lastStatus}).`,
 		);
 	}
 }

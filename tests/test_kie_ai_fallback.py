@@ -1,15 +1,22 @@
+import io
 import json
 import os
 import socket
+import subprocess
 import sys
 import unittest
+import urllib.error
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples", "python"))
 
-from beatapi import BeatAPIClient
+from beatapi import BeatAPIClient, BeatAPIError
 from kie_ai_fallback import (
+    MODEL_SPECS,
+    UncertainFallbackError,
+    classify_primary_failure,
     extract_output_url,
     is_network_or_dns_failure,
+    is_pre_submit_network_failure,
     map_kie_input_to_beatapi,
     run_media_task_with_fallback,
 )
@@ -18,7 +25,12 @@ from kie_ai_fallback import (
 class Response:
     def __init__(self, status, body):
         self.status = status
-        self._body = json.dumps(body).encode()
+        if isinstance(body, (bytes, bytearray)):
+            self._body = bytes(body)
+        elif isinstance(body, str):
+            self._body = body.encode()
+        else:
+            self._body = json.dumps(body).encode()
 
     def read(self):
         return self._body
@@ -30,54 +42,235 @@ class Response:
         return False
 
 
+class CustomStatusError(RuntimeError):
+    def __init__(self, message, *, status=None, task_id=None, aborted=False):
+        super().__init__(message)
+        self.status = status
+        self.task_id = task_id
+        self.aborted = aborted
+
+
+class AbortError(RuntimeError):
+    pass
+
+
 class KieAiFallbackTests(unittest.TestCase):
-    def test_maps_kie_video_and_image_inputs(self):
+    def test_all_12_whitelisted_models_map_cleanly_via_function_and_cli_dry_run(self):
+        self.assertEqual(len(MODEL_SPECS), 12)
+        script_path = os.path.join(
+            os.path.dirname(__file__), "..", "examples", "python", "kie_ai_fallback.py"
+        )
+        for model, spec in MODEL_SPECS.items():
+            endpoint, body = map_kie_input_to_beatapi(
+                {"model": model, "input": {"prompt": f"Test prompt for {model}."}},
+                kind=spec["kind"],
+            )
+            expected_ep = (
+                "/v1/images/tasks" if spec["kind"] == "image" else "/v1/videos/tasks"
+            )
+            self.assertEqual(endpoint, expected_ep)
+            self.assertEqual(sorted(body.keys()), ["model", "prompt"])
+
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    script_path,
+                    "--dry-run",
+                    "--kind",
+                    spec["kind"],
+                    "--model",
+                    model,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+                env={"PATH": os.environ.get("PATH", "")},
+            )
+            cli_payload = json.loads(result.stdout)
+            self.assertEqual(cli_payload["endpoint"], expected_ep)
+            self.assertEqual(cli_payload["body"]["model"], model)
+            self.assertEqual(sorted(cli_payload["body"].keys()), ["model", "prompt"])
+
+    def test_preserves_model_specific_fields_and_explicit_callback(self):
         endpoint, body = map_kie_input_to_beatapi(
             {
                 "model": "seedance-2.5",
-                "callBackUrl": "https://example.com/webhooks/beatapi",
+                "callBackUrl": "https://kie-legacy.example.com/hook",
                 "input": {
                     "prompt": "A cinematic tracking shot through a rain-lit night market.",
                     "image_url": "https://cdn.beatapi.io/samples/smart-bottle.png",
                     "aspect_ratio": "16:9",
-                    "resolution": "720p",
+                    "resolution": "4K",
                     "duration": 5,
                     "generate_audio": True,
                 },
             },
             kind="video",
+            beatapi_callback_url="https://webhooks.example.com/beatapi",
         )
         self.assertEqual(endpoint, "/v1/videos/tasks")
-        self.assertEqual(body["model"], "seedance-2.5")
-        self.assertEqual(
-            body["images"], ["https://cdn.beatapi.io/samples/smart-bottle.png"]
-        )
-        self.assertEqual(body["callback_url"], "https://example.com/webhooks/beatapi")
+        self.assertEqual(body["resolution"], "4K")
+        self.assertIs(body["generate_audio"], True)
+        self.assertEqual(body["callback_url"], "https://webhooks.example.com/beatapi")
 
-        img_endpoint, img_body = map_kie_input_to_beatapi(
+        _, veo_body = map_kie_input_to_beatapi(
+            {"model": "veo-3.1", "input": {"prompt": "Sunrise.", "quality": "quality"}},
+            kind="video",
+        )
+        self.assertEqual(veo_body["quality"], "quality")
+
+        _, kling_body = map_kie_input_to_beatapi(
             {
-                "model": "kie-image-alias",
-                "input": {
-                    "prompt": "Studio bottle photo.",
-                    "image_url": "https://cdn.beatapi.io/samples/smart-bottle.png",
-                    "aspect_ratio": "1:1",
-                    "resolution": "2K",
-                    "output_format": "png",
-                },
+                "model": "kling-v3",
+                "input": {"prompt": "Neon.", "resolution": "pro", "sound": True},
+            },
+            kind="video",
+        )
+        self.assertIs(kling_body["sound"], True)
+        self.assertEqual(kling_body["resolution"], "pro")
+
+        _, gpt_body = map_kie_input_to_beatapi(
+            {
+                "model": "gpt-image-2",
+                "input": {"prompt": "Icon.", "background": "transparent"},
             },
             kind="image",
-            beatapi_model="nano-banana-2",
         )
-        self.assertEqual(img_endpoint, "/v1/images/tasks")
-        self.assertEqual(img_body["model"], "nano-banana-2")
-        self.assertNotIn("duration", img_body)
+        self.assertEqual(gpt_body["background"], "transparent")
 
-    def test_falls_back_on_dns_gaierror(self):
+        _, h3_body = map_kie_input_to_beatapi(
+            {
+                "model": "minimax-h3",
+                "input": {"prompt": "Desert.", "resolution": "2K", "duration": 15},
+            },
+            kind="video",
+        )
+        self.assertEqual(h3_body["duration"], 15)
+
+    def test_rejects_unknown_models_cross_kind_invalid_fields_and_rules(self):
+        with self.assertRaisesRegex(ValueError, "Unknown BeatAPI model"):
+            map_kie_input_to_beatapi(
+                {"model": "made-up", "input": {"prompt": "test"}}, kind="video"
+            )
+
+        with self.assertRaisesRegex(ValueError, "cannot be submitted with kind='video'"):
+            map_kie_input_to_beatapi(
+                {"model": "nano-banana-2", "input": {"prompt": "test"}}, kind="video"
+            )
+
+        with self.assertRaisesRegex(ValueError, "cannot be submitted with kind='image'"):
+            map_kie_input_to_beatapi(
+                {"model": "seedance-2.5", "input": {"prompt": "test"}}, kind="image"
+            )
+
+        with self.assertRaisesRegex(ValueError, "not supported by model 'veo-3.1'"):
+            map_kie_input_to_beatapi(
+                {"model": "veo-3.1", "input": {"prompt": "test", "duration": 5}},
+                kind="video",
+            )
+
+        with self.assertRaisesRegex(ValueError, "not supported by model 'seedream-5-lite'"):
+            map_kie_input_to_beatapi(
+                {
+                    "model": "seedream-5-lite",
+                    "input": {"prompt": "test", "output_format": "png"},
+                },
+                kind="image",
+            )
+
+        with self.assertRaisesRegex(ValueError, "Invalid resolution '720p'"):
+            map_kie_input_to_beatapi(
+                {"model": "kling-v3", "input": {"prompt": "test", "resolution": "720p"}},
+                kind="video",
+            )
+
+        for bad_duration in (True, False, 4.5, "", "5", 0, 31):
+            with self.assertRaisesRegex(ValueError, "duration"):
+                map_kie_input_to_beatapi(
+                    {
+                        "model": "seedance-2.5",
+                        "input": {"prompt": "test", "duration": bad_duration},
+                    },
+                    kind="video",
+                )
+
+        with self.assertRaisesRegex(ValueError, "supports duration up to 15s"):
+            map_kie_input_to_beatapi(
+                {
+                    "model": "minimax-h3",
+                    "input": {"prompt": "test", "resolution": "2K", "duration": 16},
+                },
+                kind="video",
+            )
+
+        with self.assertRaisesRegex(
+            ValueError, "does not allow 'aspect_ratio' when 'images' is provided"
+        ):
+            map_kie_input_to_beatapi(
+                {
+                    "model": "kling-v4",
+                    "input": {
+                        "prompt": "test",
+                        "image_url": "https://cdn.beatapi.io/samples/smart-bottle.png",
+                        "aspect_ratio": "16:9",
+                    },
+                },
+                kind="video",
+            )
+
+        with self.assertRaisesRegex(ValueError, "https://"):
+            map_kie_input_to_beatapi(
+                {
+                    "model": "seedance-2.5",
+                    "input": {"prompt": "test", "image_url": "http://example.com/a.png"},
+                },
+                kind="video",
+            )
+
+        # Kie callBackUrl is never copied automatically
+        _, no_cb = map_kie_input_to_beatapi(
+            {
+                "model": "seedance-2.5",
+                "callBackUrl": "https://kie-only.example.com/hook",
+                "input": {"prompt": "test"},
+            },
+            kind="video",
+        )
+        self.assertNotIn("callback_url", no_cb)
+
+        with self.assertRaisesRegex(ValueError, "Do not pass callback_url inside kie_job"):
+            map_kie_input_to_beatapi(
+                {
+                    "model": "seedance-2.5",
+                    "input": {
+                        "prompt": "test",
+                        "callback_url": "https://unverified.example.com/hook",
+                    },
+                },
+                kind="video",
+            )
+
+        for bad_cb in (
+            "http://example.com/hook",
+            "https://localhost/hook",
+            "https://127.0.0.1/hook",
+            "https://example.com/" + ("a" * 2040),
+        ):
+            with self.assertRaisesRegex(ValueError, "beatapi_callback_url"):
+                map_kie_input_to_beatapi(
+                    {"model": "seedance-2.5", "input": {"prompt": "test"}},
+                    kind="video",
+                    beatapi_callback_url=bad_cb,
+                )
+
+    def test_falls_back_on_dns_gaierror_and_connection_refused(self):
         requests = []
         statuses = iter(["queued", "succeeded"])
 
         def transport(request):
-            requests.append((request.method, request.full_url, request.get_header("Idempotency-key")))
+            requests.append(
+                (request.method, request.full_url, request.get_header("Idempotency-key"))
+            )
             if request.method == "POST":
                 return Response(201, {"data": {"id": "task_py_1", "status": "queued"}})
             status = next(statuses)
@@ -111,10 +304,13 @@ class KieAiFallbackTests(unittest.TestCase):
         )
 
         dns_error = socket.gaierror(8, "nodename nor servname provided, or not known")
+        self.assertEqual(classify_primary_failure(dns_error), "pre_submit_network")
+        self.assertTrue(is_pre_submit_network_failure(dns_error))
         self.assertTrue(is_network_or_dns_failure(dns_error))
-
-        def failing_primary(_job):
-            raise dns_error
+        self.assertEqual(
+            classify_primary_failure(ConnectionRefusedError("refused")),
+            "pre_submit_network",
+        )
 
         outcome = run_media_task_with_fallback(
             kie_job={
@@ -122,7 +318,7 @@ class KieAiFallbackTests(unittest.TestCase):
                 "input": {"prompt": "Rain-lit night market.", "duration": 5},
             },
             kind="video",
-            primary_runner=failing_primary,
+            primary_runner=lambda _job: (_ for _ in ()).throw(dns_error),
             beatapi_client=client,
             idempotency_key="py-idem-1",
             interval_seconds=0.01,
@@ -142,6 +338,147 @@ class KieAiFallbackTests(unittest.TestCase):
             requests[1][1],
             "https://api.beatapi.io/v1/tasks/task_py_1",
         )
+
+    def test_blocks_4xx_abort_accepted_task_and_default_uncertain_fallback(self):
+        calls = {"count": 0}
+
+        def transport(request):
+            calls["count"] += 1
+            if request.method == "POST":
+                return Response(201, {"data": {"id": "task_optin", "status": "queued"}})
+            return Response(
+                200,
+                {
+                    "data": {
+                        "id": "task_optin",
+                        "status": "succeeded",
+                        "output": {"url": "https://media.example.com/optin.mp4"},
+                    }
+                },
+            )
+
+        client = BeatAPIClient(
+            api_key="sk_test",
+            transport=transport,
+            sleep=lambda _s: None,
+            random=lambda: 0,
+        )
+
+        tricky_400 = CustomStatusError("network error: bad prompt", status=400)
+        rate_429 = CustomStatusError("rate limited", status=429)
+        aborted = AbortError("cancelled")
+        accepted = CustomStatusError("poll error", task_id="kie_accepted_1")
+
+        self.assertEqual(classify_primary_failure(tricky_400), "non_retryable")
+        self.assertFalse(is_network_or_dns_failure(tricky_400))
+        self.assertEqual(classify_primary_failure(rate_429), "non_retryable")
+        self.assertEqual(classify_primary_failure(aborted), "non_retryable")
+        self.assertEqual(classify_primary_failure(accepted), "accepted_upstream")
+
+        for err in (tricky_400, rate_429, aborted, accepted):
+            with self.assertRaises(type(err)):
+                run_media_task_with_fallback(
+                    kie_job={"model": "seedance-2.5", "input": {"prompt": "test"}},
+                    primary_runner=lambda _j, e=err: (_ for _ in ()).throw(e),
+                    beatapi_client=client,
+                    allow_uncertain_fallback=True,
+                )
+
+        # Uncertain outcomes (5xx, timeout, connection reset, generic URLError) blocked by default
+        uncertain_errors = [
+            CustomStatusError("Bad Gateway", status=502),
+            TimeoutError("timed out"),
+            ConnectionResetError("reset by peer"),
+            urllib.error.URLError("unexpected EOF"),
+        ]
+        for err in uncertain_errors:
+            self.assertEqual(classify_primary_failure(err), "uncertain_submission")
+            with self.assertRaises(UncertainFallbackError):
+                run_media_task_with_fallback(
+                    kie_job={"model": "seedance-2.5", "input": {"prompt": "test"}},
+                    primary_runner=lambda _j, e=err: (_ for _ in ()).throw(e),
+                    beatapi_client=client,
+                )
+        self.assertEqual(calls["count"], 0)
+
+        # Explicit opt-in succeeds on 502
+        outcome = run_media_task_with_fallback(
+            kie_job={"model": "seedance-2.5", "input": {"prompt": "test"}},
+            primary_runner=lambda _j: (_ for _ in ()).throw(uncertain_errors[0]),
+            beatapi_client=client,
+            allow_uncertain_fallback=True,
+            interval_seconds=0.01,
+            max_attempts=3,
+        )
+        self.assertEqual(outcome["provider"], "beatapi")
+        self.assertEqual(outcome["output_url"], "https://media.example.com/optin.mp4")
+
+    def test_python_client_handles_non_json_http_errors_and_deadlines(self):
+        def html_502_transport(request):
+            raise urllib.error.HTTPError(
+                request.full_url,
+                502,
+                "Bad Gateway",
+                hdrs={},
+                fp=io.BytesIO(b"<html>502 Bad Gateway</html>"),
+            )
+
+        client_502 = BeatAPIClient(api_key="sk_test", transport=html_502_transport)
+        with self.assertRaises(BeatAPIError) as ctx:
+            client_502.get_task("task_1")
+        self.assertEqual(ctx.exception.status, 502)
+        self.assertIn("502", str(ctx.exception))
+
+        client_html_200 = BeatAPIClient(
+            api_key="sk_test",
+            transport=lambda _req: Response(200, "<html>not json</html>"),
+        )
+        with self.assertRaises(BeatAPIError) as ctx2:
+            client_html_200.get_task("task_1")
+        self.assertEqual(ctx2.exception.status, 200)
+        self.assertEqual(ctx2.exception.code, "invalid_response")
+
+        # poll_after_seconds + overall timeout_seconds deadline
+        sleeps = []
+        clock = {"now": 0.0}
+        seq = iter(
+            [
+                {"id": "task_1", "status": "processing", "poll_after_seconds": 2},
+                {"id": "task_1", "status": "succeeded", "output": {"url": "https://media.example.com/ok.mp4"}},
+            ]
+        )
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            clock["now"] += seconds
+
+        poll_client = BeatAPIClient(
+            api_key="sk_test",
+            transport=lambda _req: Response(200, {"data": next(seq)}),
+            sleep=fake_sleep,
+            random=lambda: 0.0,
+            monotonic=lambda: clock["now"],
+        )
+        done = poll_client.wait_for_task(
+            "task_1", interval_seconds=5, max_attempts=5, timeout_seconds=10
+        )
+        self.assertEqual(done["status"], "succeeded")
+        self.assertEqual(sleeps, [2.0])
+
+        slow_clock = {"now": 0.0}
+        slow_client = BeatAPIClient(
+            api_key="sk_test",
+            transport=lambda _req: Response(
+                200, {"data": {"id": "task_slow", "status": "processing"}}
+            ),
+            sleep=lambda s: slow_clock.__setitem__("now", slow_clock["now"] + s),
+            random=lambda: 0.0,
+            monotonic=lambda: slow_clock["now"],
+        )
+        with self.assertRaisesRegex(TimeoutError, "did not finish within 1.0s"):
+            slow_client.wait_for_task(
+                "task_slow", interval_seconds=0.5, max_attempts=10, timeout_seconds=1.0
+            )
 
     def test_extract_output_url(self):
         self.assertEqual(
