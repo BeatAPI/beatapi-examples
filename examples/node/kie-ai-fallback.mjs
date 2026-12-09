@@ -59,7 +59,7 @@ export const MODEL_SPECS = Object.freeze({
 			},
 			resolution: { type: "enum", values: ["1K", "2K", "4K"] },
 			background: { type: "enum", values: ["auto", "opaque", "transparent"] },
-			size: { type: "pattern", pattern: /^[0-9]+[xX×][0-9]+$/ },
+			size: { type: "gpt_image_size" },
 		},
 		rules: { sizeReplacesResolutionAndAspectRatio: true },
 	},
@@ -126,7 +126,11 @@ export const MODEL_SPECS = Object.freeze({
 			reference_videos: { type: "https_uri_array", maxItems: 10 },
 			reference_audios: { type: "https_uri_array", maxItems: 10 },
 		},
-		rules: { imagesMutuallyExclusiveWithReferences: true },
+		rules: {
+			imagesMutuallyExclusiveWithReferences: true,
+			draftFinalAllowedFields: ["draft_task_id", "resolution", "output_format", "return_last_frame"],
+			draftFinalResolutions: ["1080p", "4K"],
+		},
 	},
 	"veo-3.1": {
 		kind: "video",
@@ -151,8 +155,9 @@ export const MODEL_SPECS = Object.freeze({
 			sound: { type: "boolean" },
 			multi_shots: { type: "boolean" },
 			elements: { type: "array", maxItems: 3 },
-			multi_prompt: { type: "array", maxItems: 5 },
+			multi_prompt: { type: "kling_multi_prompt", maxItems: 5 },
 		},
+		rules: { klingMultiShotRules: true },
 	},
 	"kling-v4": {
 		kind: "video",
@@ -172,6 +177,7 @@ export const MODEL_SPECS = Object.freeze({
 			forbidAspectRatioWithImages: true,
 			forbidElementsWithImages: true,
 			maxImagesRelativeToDuration: 1,
+			keepOriginalSoundRequiresReferenceVideos: true,
 		},
 	},
 	"minimax-h3": {
@@ -215,12 +221,6 @@ const UNCERTAIN_TRANSPORT_CODES = new Set([
 	"UND_ERR_SOCKET",
 ]);
 
-const PRE_SUBMIT_MESSAGE_PATTERN =
-	/\b(ENOTFOUND|EAI_AGAIN|NXDOMAIN|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|nodename nor servname|Temporary failure in name resolution)\b/i;
-
-const UNCERTAIN_MESSAGE_PATTERN =
-	/\b(ETIMEDOUT|ECONNRESET|timed out|socket hang up)\b/i;
-
 const REFERENCE_FIELDS = [
 	"reference_images",
 	"reference_videos",
@@ -233,6 +233,14 @@ export class UncertainFallbackError extends Error {
 		this.name = "UncertainFallbackError";
 		this.classification = classification;
 	}
+}
+
+function codePointLength(value) {
+	return Array.from(value).length;
+}
+
+function isPlainObject(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isPrivateOrLocalHostname(hostname) {
@@ -308,6 +316,84 @@ function validateHttpsUriArray(value, fieldName, maxItems) {
 	);
 }
 
+function validateGptImageSize(model, value) {
+	if (typeof value !== "string") {
+		throw new TypeError(`size for model "${model}" must be a WIDTHxHEIGHT string.`);
+	}
+	const match = /^([0-9]+)[xX×]([0-9]+)$/.exec(value);
+	if (!match) {
+		throw new TypeError(
+			`Invalid size "${value}" for model "${model}". Expected WIDTHxHEIGHT (for example "1536x1024").`,
+		);
+	}
+	const width = Number.parseInt(match[1], 10);
+	const height = Number.parseInt(match[2], 10);
+	if (
+		width < 16 ||
+		width > 3840 ||
+		height < 16 ||
+		height > 3840 ||
+		width % 16 !== 0 ||
+		height % 16 !== 0
+	) {
+		throw new RangeError(
+			`Invalid size "${value}" for model "${model}": both edges must be multiples of 16 between 16 and 3840 px.`,
+		);
+	}
+	const area = width * height;
+	if (area < 655_360 || area > 8_294_400) {
+		throw new RangeError(
+			`Invalid size "${value}" for model "${model}": total pixels (${area}) must be between 655,360 and 8,294,400.`,
+		);
+	}
+	const longEdge = Math.max(width, height);
+	const shortEdge = Math.min(width, height);
+	if (longEdge > shortEdge * 3) {
+		throw new RangeError(
+			`Invalid size "${value}" for model "${model}": aspect ratio must be at most 3:1.`,
+		);
+	}
+	return value;
+}
+
+function validateKlingMultiPrompt(model, value, maxItems) {
+	if (!Array.isArray(value) || value.length < 1 || value.length > maxItems) {
+		throw new TypeError(
+			`multi_prompt for model "${model}" must be an array with 1 to ${maxItems} shot objects.`,
+		);
+	}
+	return value.map((shot, index) => {
+		if (!isPlainObject(shot)) {
+			throw new TypeError(`multi_prompt[${index}] must be an object with prompt and duration.`);
+		}
+		for (const shotKey of Object.keys(shot)) {
+			if (shotKey !== "prompt" && shotKey !== "duration") {
+				throw new TypeError(
+					`Unexpected field "${shotKey}" in multi_prompt[${index}] for model "${model}".`,
+				);
+			}
+		}
+		const shotPrompt = typeof shot.prompt === "string" ? shot.prompt.trim() : "";
+		if (!shotPrompt) {
+			throw new TypeError(`multi_prompt[${index}].prompt is required and must be a non-empty string.`);
+		}
+		if (codePointLength(shotPrompt) > 500) {
+			throw new RangeError(`multi_prompt[${index}].prompt must be at most 500 Unicode characters.`);
+		}
+		if (typeof shot.duration !== "number" || !Number.isInteger(shot.duration)) {
+			throw new TypeError(
+				`multi_prompt[${index}].duration must be an integer (got ${JSON.stringify(shot.duration)}).`,
+			);
+		}
+		if (shot.duration < 1 || shot.duration > 12) {
+			throw new RangeError(
+				`multi_prompt[${index}].duration must be between 1 and 12 (got ${shot.duration}).`,
+			);
+		}
+		return { prompt: shotPrompt, duration: shot.duration };
+	});
+}
+
 function normalizeImages(source, maxItems) {
 	const provided = [];
 	if (source.images !== undefined && source.images !== null) {
@@ -379,6 +465,12 @@ function validateField(model, key, value, rule) {
 		}
 		return value;
 	}
+	if (rule.type === "gpt_image_size") {
+		return validateGptImageSize(model, value);
+	}
+	if (rule.type === "kling_multi_prompt") {
+		return validateKlingMultiPrompt(model, value, rule.maxItems);
+	}
 	if (rule.type === "https_uri_array") {
 		return validateHttpsUriArray(value, key, rule.maxItems);
 	}
@@ -435,46 +527,103 @@ export function mapKieInputToBeatAPI(
 		);
 	}
 
-	const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
-	if (!prompt) {
-		throw new TypeError("prompt is required.");
-	}
-	if (prompt.length > 5000) {
-		throw new RangeError("prompt must be at most 5000 characters.");
-	}
-
-	const body = { model: rawModel, prompt };
-
-	const images = normalizeImages(input, spec.imagesMax);
-	if (images.length > 0) {
-		body.images = images;
-	}
-
 	if (input.callback_url !== undefined && input.callback_url !== null && input.callback_url !== "") {
 		throw new TypeError(
 			"Do not pass callback_url inside kieJob; register an endpoint via POST /v1/webhooks and pass beatapiCallbackUrl explicitly, or omit it to use polling.",
 		);
 	}
 
+	const rules = spec.rules || {};
+	const hasDraftTaskId =
+		rules.draftFinalAllowedFields !== undefined &&
+		input.draft_task_id !== undefined &&
+		input.draft_task_id !== null &&
+		input.draft_task_id !== "";
+
+	const body = { model: rawModel };
+
 	const ignoredWrapperKeys = hasNestedInput
 		? new Set(["prompt", "images", "image_urls", "image_url", "callback_url"])
 		: new Set(["model", "input", "callBackUrl", "prompt", "images", "image_urls", "image_url", "callback_url"]);
 
-	for (const [key, value] of Object.entries(input)) {
-		if (value === undefined || value === null || ignoredWrapperKeys.has(key)) {
-			continue;
-		}
-		const fieldRule = spec.fields[key];
-		if (!fieldRule) {
+	if (hasDraftTaskId) {
+		if (input.prompt !== undefined && input.prompt !== null && String(input.prompt).trim() !== "") {
 			throw new TypeError(
-				`Field "${key}" is not supported by model "${rawModel}".`,
+				`Model "${rawModel}" draft-to-final mode ("draft_task_id") does not accept "prompt"; only resolution (1080p/4K), output_format, and return_last_frame may be sent beside draft_task_id.`,
 			);
 		}
-		body[key] = validateField(rawModel, key, value, fieldRule);
+		const images = normalizeImages(input, spec.imagesMax);
+		if (images.length > 0) {
+			throw new TypeError(
+				`Model "${rawModel}" draft-to-final mode ("draft_task_id") does not accept "images".`,
+			);
+		}
+
+		const allowedDraftFinal = new Set(rules.draftFinalAllowedFields);
+		for (const [key, value] of Object.entries(input)) {
+			if (value === undefined || value === null || ignoredWrapperKeys.has(key)) {
+				continue;
+			}
+			if (!allowedDraftFinal.has(key)) {
+				throw new TypeError(
+					`Field "${key}" cannot be sent with "draft_task_id" on model "${rawModel}". Allowed fields beside draft_task_id: resolution (1080p/4K), output_format, return_last_frame.`,
+				);
+			}
+			const fieldRule = spec.fields[key];
+			body[key] = validateField(rawModel, key, value, fieldRule);
+		}
+
+		if (
+			body.resolution !== undefined &&
+			!rules.draftFinalResolutions.includes(body.resolution)
+		) {
+			throw new TypeError(
+				`Model "${rawModel}" draft-to-final mode only accepts resolution ${rules.draftFinalResolutions.join(" or ")} (got "${body.resolution}").`,
+			);
+		}
+	} else {
+		const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
+		if (!prompt) {
+			throw new TypeError("prompt is required.");
+		}
+		if (codePointLength(prompt) > 5000) {
+			throw new RangeError("prompt must be at most 5000 Unicode characters.");
+		}
+		body.prompt = prompt;
+
+		const images = normalizeImages(input, spec.imagesMax);
+		if (images.length > 0) {
+			body.images = images;
+		}
+
+		for (const [key, value] of Object.entries(input)) {
+			if (value === undefined || value === null || ignoredWrapperKeys.has(key)) {
+				continue;
+			}
+			const fieldRule = spec.fields[key];
+			if (!fieldRule) {
+				throw new TypeError(
+					`Field "${key}" is not supported by model "${rawModel}".`,
+				);
+			}
+			body[key] = validateField(rawModel, key, value, fieldRule);
+		}
+
+		if (rawModel === "seedance-2.5" && body.draft === true) {
+			if (body.resolution !== undefined && body.resolution !== "480p") {
+				throw new TypeError(
+					`Model "seedance-2.5" draft mode only supports resolution "480p" (got "${body.resolution}").`,
+				);
+			}
+			if (body.task_type === "edit" || body.task_type === "extend") {
+				throw new TypeError(
+					`Model "seedance-2.5" draft mode cannot be combined with task_type "${body.task_type}".`,
+				);
+			}
+		}
 	}
 
 	// Enforce cross-field x-beatapi-rules
-	const rules = spec.rules || {};
 	if (
 		rules.sizeReplacesResolutionAndAspectRatio &&
 		body.size !== undefined &&
@@ -519,6 +668,41 @@ export function mapKieInputToBeatAPI(
 	}
 
 	if (
+		rules.keepOriginalSoundRequiresReferenceVideos &&
+		body.keep_original_sound === true &&
+		body.reference_videos === undefined
+	) {
+		throw new TypeError(
+			`Model "${rawModel}" requires "reference_videos" when "keep_original_sound" is true.`,
+		);
+	}
+
+	if (rules.klingMultiShotRules) {
+		if (body.multi_shots === true && body.multi_prompt === undefined) {
+			throw new TypeError(
+				`Model "${rawModel}" requires "multi_prompt" when "multi_shots" is true.`,
+			);
+		}
+		if (body.multi_shots === true && body.images !== undefined && body.images.length > 1) {
+			throw new TypeError(
+				`Model "${rawModel}" multi-shot mode accepts at most 1 first-frame image in "images".`,
+			);
+		}
+		if (body.multi_prompt !== undefined) {
+			const expectedDuration = body.duration ?? 5;
+			const totalShotDuration = body.multi_prompt.reduce(
+				(sum, shot) => sum + shot.duration,
+				0,
+			);
+			if (totalShotDuration !== expectedDuration) {
+				throw new RangeError(
+					`Model "${rawModel}" multi_prompt shot durations must sum to ${expectedDuration}s (got ${totalShotDuration}s).`,
+				);
+			}
+		}
+	}
+
+	if (
 		rules.maxDurationByResolution &&
 		body.resolution !== undefined &&
 		body.duration !== undefined
@@ -559,17 +743,33 @@ function getHttpStatus(error) {
 	return null;
 }
 
+function collectErrorChain(error, maxDepth = 4) {
+	const chain = [];
+	let current = error;
+	for (let depth = 0; depth < maxDepth && current && typeof current === "object"; depth += 1) {
+		if (chain.includes(current)) break;
+		chain.push(current);
+		current = current.cause;
+	}
+	return chain;
+}
+
 /**
  * Classify a primary-provider error to prevent duplicate paid submissions:
- * - "pre_submit_network": proven DNS/connection refusal before upstream receipt -> safe to fail over.
- * - "accepted_upstream": upstream already returned a taskId -> stay on primary and poll.
- * - "uncertain_submission": 5xx, read timeout, or connection reset -> ambiguous receipt; do NOT
- *   auto-submit a second paid job unless the caller explicitly opts in.
- * - "non_retryable": 4xx (even if message mentions "network error"), AbortError, or local validation error.
+ * - "accepted_upstream": already in poll phase or upstream returned a taskId -> stay on primary.
+ * - "pre_submit_network": proven low-level DNS/connect socket code before upstream receipt -> safe to fail over.
+ * - "uncertain_submission": HTTP 5xx, read timeout, or connection reset -> ambiguous receipt; do NOT
+ *   auto-submit a second paid job unless the caller explicitly opts in with boolean true.
+ * - "non_retryable": 4xx, AbortError, or plain application errors (never inferred from message text alone).
  */
-export function classifyPrimaryFailure(error) {
+export function classifyPrimaryFailure(error, { phase } = {}) {
 	if (!error || typeof error !== "object") {
 		return "non_retryable";
+	}
+
+	const effectivePhase = phase ?? error.phase;
+	if (effectivePhase === "poll") {
+		return "accepted_upstream";
 	}
 
 	if (
@@ -579,17 +779,20 @@ export function classifyPrimaryFailure(error) {
 		return "accepted_upstream";
 	}
 
+	const chain = collectErrorChain(error);
+
 	if (
-		error.name === "AbortError" ||
-		error.code === "ABORT_ERR" ||
-		error.cause?.name === "AbortError" ||
-		error.cause?.code === "ABORT_ERR" ||
-		error.aborted === true
+		chain.some(
+			(item) =>
+				item.name === "AbortError" ||
+				item.code === "ABORT_ERR" ||
+				item.aborted === true,
+		)
 	) {
 		return "non_retryable";
 	}
 
-	// Always check HTTP status before inspecting error message text.
+	// Always check HTTP status before inspecting low-level transport codes.
 	const status = getHttpStatus(error);
 	if (status !== null) {
 		if (status >= 500 && status < 600) {
@@ -598,36 +801,30 @@ export function classifyPrimaryFailure(error) {
 		return "non_retryable";
 	}
 
-	const codes = [error.code, error.cause?.code].filter(Boolean);
-	if (codes.some((code) => PRE_SUBMIT_NETWORK_CODES.has(code))) {
+	// Only real system/socket error codes qualify as proven pre-submit network failures.
+	if (chain.some((item) => typeof item.code === "string" && PRE_SUBMIT_NETWORK_CODES.has(item.code))) {
 		return "pre_submit_network";
 	}
 
 	if (
-		error.name === "TimeoutError" ||
-		error.cause?.name === "TimeoutError" ||
-		codes.some((code) => UNCERTAIN_TRANSPORT_CODES.has(code))
+		chain.some(
+			(item) =>
+				item.name === "TimeoutError" ||
+				(typeof item.code === "string" && UNCERTAIN_TRANSPORT_CODES.has(item.code)),
+		)
 	) {
-		return "uncertain_submission";
-	}
-
-	const message = `${error.message || ""} ${error.cause?.message || ""}`;
-	if (PRE_SUBMIT_MESSAGE_PATTERN.test(message)) {
-		return "pre_submit_network";
-	}
-	if (UNCERTAIN_MESSAGE_PATTERN.test(message)) {
 		return "uncertain_submission";
 	}
 
 	return "non_retryable";
 }
 
-export function isPreSubmitNetworkFailure(error) {
-	return classifyPrimaryFailure(error) === "pre_submit_network";
+export function isPreSubmitNetworkFailure(error, options) {
+	return classifyPrimaryFailure(error, options) === "pre_submit_network";
 }
 
-export function isNetworkOrDnsFailure(error) {
-	return isPreSubmitNetworkFailure(error);
+export function isNetworkOrDnsFailure(error, options) {
+	return isPreSubmitNetworkFailure(error, options);
 }
 
 function generateIdempotencyKey() {
@@ -639,16 +836,36 @@ function generateIdempotencyKey() {
 	);
 }
 
+function extractPrimaryTaskId(submitted) {
+	if (typeof submitted === "string" && submitted.trim()) {
+		return submitted.trim();
+	}
+	if (submitted && typeof submitted === "object") {
+		for (const key of ["taskId", "task_id", "id"]) {
+			if (typeof submitted[key] === "string" && submitted[key].trim()) {
+				return submitted[key].trim();
+			}
+		}
+	}
+	return null;
+}
+
 /**
  * Serverless-safe multi-provider execution with duplicate-submission protection:
- * - Tries `primaryRunner` when supplied.
- * - Automatically falls back to BeatAPI ONLY on proven pre-submit DNS/connect failures.
+ * - Prefer `submitPrimary` + `pollPrimary` so submission and polling phases are
+ *   explicitly separated: once `submitPrimary` returns a taskId, any subsequent
+ *   `pollPrimary` error (including DNS ENOTFOUND) NEVER creates a second BeatAPI task.
+ * - Also supports a single `primaryRunner` for simple adapters; errors carrying
+ *   `phase: "poll"` or `taskId`/`task_id` never trigger fallback.
+ * - Automatically fails over to BeatAPI ONLY on proven pre-submit socket/DNS codes.
  * - On uncertain outcomes (HTTP 5xx, read timeout, connection reset), throws
- *   `UncertainFallbackError` by default unless `allowUncertainFallback: true` is set.
- * - Never masks 4xx errors, caller cancellations (AbortError), or already-accepted task IDs.
+ *   `UncertainFallbackError` by default unless `allowUncertainFallback === true`
+ *   (strict boolean check; non-boolean values like `"false"` throw `TypeError`).
  */
 export async function runMediaTaskWithFallback({
 	primaryRunner,
+	submitPrimary,
+	pollPrimary,
 	kieJob,
 	kind = "video",
 	beatapiModel,
@@ -658,16 +875,86 @@ export async function runMediaTaskWithFallback({
 	allowUncertainFallback = false,
 	pollOptions = {},
 }) {
-	if (typeof primaryRunner === "function") {
+	if (typeof allowUncertainFallback !== "boolean") {
+		throw new TypeError(
+			`allowUncertainFallback must be a boolean (got ${typeof allowUncertainFallback}: ${JSON.stringify(allowUncertainFallback)}).`,
+		);
+	}
+
+	if (typeof primaryRunner === "function" && (typeof submitPrimary === "function" || typeof pollPrimary === "function")) {
+		throw new TypeError(
+			"Pass either primaryRunner or submitPrimary/pollPrimary, not both.",
+		);
+	}
+	if (typeof pollPrimary === "function" && typeof submitPrimary !== "function") {
+		throw new TypeError("pollPrimary requires submitPrimary.");
+	}
+
+	if (typeof submitPrimary === "function") {
+		let submitted;
+		let shouldFailOver = false;
+		try {
+			submitted = await submitPrimary(kieJob);
+		} catch (error) {
+			const classification = classifyPrimaryFailure(error, {
+				phase: error?.phase || "submit",
+			});
+			if (classification === "pre_submit_network") {
+				shouldFailOver = true;
+			} else if (classification === "uncertain_submission") {
+				if (allowUncertainFallback === true) {
+					shouldFailOver = true;
+				} else {
+					throw new UncertainFallbackError(
+						"Primary provider failed during submission with an uncertain outcome (5xx/timeout/reset). " +
+							"Reconcile with the primary provider before retrying, or pass allowUncertainFallback: true to accept duplicate-billing risk.",
+						{ cause: error, classification },
+					);
+				}
+			} else {
+				throw error;
+			}
+		}
+
+		if (!shouldFailOver) {
+			const primaryTaskId = extractPrimaryTaskId(submitted);
+			if (typeof pollPrimary !== "function") {
+				return {
+					provider: "primary",
+					taskId: primaryTaskId,
+					result: submitted,
+				};
+			}
+			try {
+				const polled = await pollPrimary(primaryTaskId ?? submitted, submitted);
+				return {
+					provider: "primary",
+					taskId: primaryTaskId,
+					result: polled,
+				};
+			} catch (pollError) {
+				// Primary task was already accepted: NEVER create a duplicate BeatAPI task.
+				if (pollError && typeof pollError === "object") {
+					if (primaryTaskId && !pollError.taskId && !pollError.task_id) {
+						pollError.taskId = primaryTaskId;
+					}
+					if (!pollError.phase) {
+						pollError.phase = "poll";
+					}
+				}
+				throw pollError;
+			}
+		}
+	} else if (typeof primaryRunner === "function") {
 		try {
 			const primaryResult = await primaryRunner(kieJob);
 			return { provider: "primary", result: primaryResult };
 		} catch (error) {
 			const classification = classifyPrimaryFailure(error);
 			if (classification === "pre_submit_network") {
-				// Safe to fail over: request never reached upstream.
+				// Safe to fail over: proven socket/DNS failure before upstream receipt.
 			} else if (classification === "uncertain_submission") {
-				if (!allowUncertainFallback) {
+				if (allowUncertainFallback !== true) {
 					throw new UncertainFallbackError(
 						"Primary provider failed with an uncertain outcome (5xx/timeout/reset). " +
 							"Reconcile with the primary provider before retrying, or pass allowUncertainFallback: true to accept duplicate-billing risk.",

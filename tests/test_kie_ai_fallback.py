@@ -492,6 +492,229 @@ class KieAiFallbackTests(unittest.TestCase):
             "https://media.example.com/b.mp4",
         )
 
+    def test_r1_never_fails_over_after_submit_or_on_plain_message_enotfound(self):
+        creates = {"count": 0}
+
+        def transport(request):
+            if request.method == "POST":
+                creates["count"] += 1
+            return Response(201, {"data": {"id": "task_should_not_exist", "status": "queued"}})
+
+        spy_client = BeatAPIClient(
+            api_key="sk_test",
+            transport=transport,
+            sleep=lambda _s: None,
+            random=lambda: 0.0,
+        )
+
+        dns_error = socket.gaierror(8, "nodename nor servname provided, or not known")
+        with self.assertRaises(socket.gaierror) as ctx:
+            run_media_task_with_fallback(
+                kie_job={"model": "seedance-2.5", "input": {"prompt": "Night market."}},
+                submit_primary=lambda _job: {"task_id": "kie_accepted_999"},
+                poll_primary=lambda _tid: (_ for _ in ()).throw(dns_error),
+                beatapi_client=spy_client,
+                allow_uncertain_fallback=True,
+            )
+        self.assertEqual(getattr(ctx.exception, "task_id", None), "kie_accepted_999")
+        self.assertEqual(getattr(ctx.exception, "phase", None), "poll")
+        self.assertEqual(creates["count"], 0)
+
+        plain_error = RuntimeError("unexpected ENOTFOUND in response")
+        self.assertEqual(classify_primary_failure(plain_error), "non_retryable")
+        self.assertFalse(is_pre_submit_network_failure(plain_error))
+        with self.assertRaises(RuntimeError):
+            run_media_task_with_fallback(
+                kie_job={"model": "seedance-2.5", "input": {"prompt": "Night market."}},
+                primary_runner=lambda _job: (_ for _ in ()).throw(plain_error),
+                beatapi_client=spy_client,
+                allow_uncertain_fallback=True,
+            )
+        self.assertEqual(creates["count"], 0)
+
+    def test_r2_strict_boolean_allow_uncertain_fallback(self):
+        creates = {"count": 0}
+
+        def transport(request):
+            if request.method == "POST":
+                creates["count"] += 1
+                return Response(201, {"data": {"id": "task_r2_py", "status": "queued"}})
+            return Response(
+                200,
+                {
+                    "data": {
+                        "id": "task_r2_py",
+                        "status": "succeeded",
+                        "output": {"url": "https://media.example.com/r2_py.mp4"},
+                    }
+                },
+            )
+
+        spy_client = BeatAPIClient(
+            api_key="sk_test",
+            transport=transport,
+            sleep=lambda _s: None,
+            random=lambda: 0.0,
+        )
+        job = {"model": "seedance-2.5", "input": {"prompt": "Night market."}}
+
+        # 1) Default (False) -> 0 creates
+        with self.assertRaises(UncertainFallbackError):
+            run_media_task_with_fallback(
+                kie_job=job,
+                primary_runner=lambda _j: (_ for _ in ()).throw(TimeoutError("read timed out")),
+                beatapi_client=spy_client,
+            )
+        self.assertEqual(creates["count"], 0)
+
+        # 2) Explicit False -> 0 creates
+        with self.assertRaises(UncertainFallbackError):
+            run_media_task_with_fallback(
+                kie_job=job,
+                primary_runner=lambda _j: (_ for _ in ()).throw(TimeoutError("read timed out")),
+                beatapi_client=spy_client,
+                allow_uncertain_fallback=False,
+            )
+        self.assertEqual(creates["count"], 0)
+
+        # 3) Non-boolean values (including string "false") -> immediate TypeError, 0 creates
+        for bad_flag in ("false", "true", 1, 0, None):
+            with self.assertRaises(TypeError):
+                run_media_task_with_fallback(
+                    kie_job=job,
+                    primary_runner=lambda _j: (_ for _ in ()).throw(TimeoutError("read timed out")),
+                    beatapi_client=spy_client,
+                    allow_uncertain_fallback=bad_flag,  # type: ignore[arg-type]
+                )
+        self.assertEqual(creates["count"], 0)
+
+        # 4) Explicit True -> 1 create
+        outcome = run_media_task_with_fallback(
+            kie_job=job,
+            primary_runner=lambda _j: (_ for _ in ()).throw(TimeoutError("read timed out")),
+            beatapi_client=spy_client,
+            allow_uncertain_fallback=True,
+            interval_seconds=0.01,
+            max_attempts=3,
+        )
+        self.assertEqual(outcome["provider"], "beatapi")
+        self.assertEqual(creates["count"], 1)
+
+    def test_r3_model_edge_cases(self):
+        draft_id = "task_" + ("A1b2C3d4" * 4)
+
+        # 1) seedance-2.5 draft-to-final branch
+        _, draft_body = map_kie_input_to_beatapi(
+            {
+                "model": "seedance-2.5",
+                "input": {
+                    "draft_task_id": draft_id,
+                    "resolution": "1080p",
+                    "output_format": "mp4",
+                    "return_last_frame": True,
+                },
+            },
+            kind="video",
+        )
+        self.assertNotIn("prompt", draft_body)
+        self.assertEqual(draft_body["draft_task_id"], draft_id)
+
+        with self.assertRaisesRegex(ValueError, "does not accept 'prompt'"):
+            map_kie_input_to_beatapi(
+                {
+                    "model": "seedance-2.5",
+                    "input": {"draft_task_id": draft_id, "prompt": "Forbidden", "resolution": "1080p"},
+                },
+                kind="video",
+            )
+        with self.assertRaisesRegex(ValueError, "only accepts resolution 1080p or 4K"):
+            map_kie_input_to_beatapi(
+                {"model": "seedance-2.5", "input": {"draft_task_id": draft_id, "resolution": "720p"}},
+                kind="video",
+            )
+
+        # 2) kling-v3 multi_prompt nested validation & duration sum
+        _, multi_body = map_kie_input_to_beatapi(
+            {
+                "model": "kling-v3",
+                "input": {
+                    "prompt": "Two shots.",
+                    "multi_shots": True,
+                    "duration": 6,
+                    "multi_prompt": [
+                        {"prompt": "Wide shot", "duration": 2},
+                        {"prompt": "Close up", "duration": 4},
+                    ],
+                },
+            },
+            kind="video",
+        )
+        self.assertEqual(len(multi_body["multi_prompt"]), 2)
+
+        with self.assertRaisesRegex(ValueError, r"multi_prompt\[0\]\.duration must be an integer"):
+            map_kie_input_to_beatapi(
+                {
+                    "model": "kling-v3",
+                    "input": {"prompt": "Test", "multi_prompt": [{"prompt": "Missing duration"}]},
+                },
+                kind="video",
+            )
+        with self.assertRaisesRegex(ValueError, "Unexpected field"):
+            map_kie_input_to_beatapi(
+                {
+                    "model": "kling-v3",
+                    "input": {
+                        "prompt": "Test",
+                        "duration": 5,
+                        "multi_prompt": [{"prompt": "Shot", "duration": 5, "extra": 1}],
+                    },
+                },
+                kind="video",
+            )
+        with self.assertRaisesRegex(ValueError, "must sum to 6s"):
+            map_kie_input_to_beatapi(
+                {
+                    "model": "kling-v3",
+                    "input": {
+                        "prompt": "Test",
+                        "duration": 6,
+                        "multi_prompt": [{"prompt": "Shot", "duration": 4}],
+                    },
+                },
+                kind="video",
+            )
+
+        # 3) gpt-image-2 size constraints & kling-v4 keep_original_sound dependency
+        _, size_body = map_kie_input_to_beatapi(
+            {"model": "gpt-image-2", "input": {"prompt": "Poster.", "size": "1536x1024"}},
+            kind="image",
+        )
+        self.assertEqual(size_body["size"], "1536x1024")
+        for bad_size in ("1x1", "1000x1000", "512x512", "3840x2560", "2400x640"):
+            with self.assertRaisesRegex(ValueError, "Invalid size"):
+                map_kie_input_to_beatapi(
+                    {"model": "gpt-image-2", "input": {"prompt": "Poster.", "size": bad_size}},
+                    kind="image",
+                )
+
+        with self.assertRaisesRegex(ValueError, "requires 'reference_videos'"):
+            map_kie_input_to_beatapi(
+                {"model": "kling-v4", "input": {"prompt": "Test", "keep_original_sound": True}},
+                kind="video",
+            )
+
+        # 4) 3000 astral Unicode code points accepted; 5001 rejected
+        _, emoji_body = map_kie_input_to_beatapi(
+            {"model": "seedance-2.5", "input": {"prompt": "🚀" * 3000}},
+            kind="video",
+        )
+        self.assertEqual(len(emoji_body["prompt"]), 3000)
+        with self.assertRaisesRegex(ValueError, "at most 5000 Unicode characters"):
+            map_kie_input_to_beatapi(
+                {"model": "seedance-2.5", "input": {"prompt": "🚀" * 5001}},
+                kind="video",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

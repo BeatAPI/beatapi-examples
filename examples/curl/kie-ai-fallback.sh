@@ -10,33 +10,35 @@ set -euo pipefail
 #   BEATAPI_BASE_URL               API base URL (default: https://api.beatapi.io)
 #   BEATAPI_API_KEY                Required unless DRY_RUN=1
 #   IDEMPOTENCY_KEY                Optional Idempotency-Key header (<= 255 chars)
-#   CONNECT_TIMEOUT_SECONDS        curl --connect-timeout (default: 10)
-#   REQUEST_TIMEOUT_SECONDS        curl --max-time per request (default: 60)
+#   CONNECT_TIMEOUT_SECONDS        curl --connect-timeout (> 0, default: 10; alias: CONNECT_TIMEOUT)
+#   REQUEST_TIMEOUT_SECONDS        curl --max-time per request (> 0, default: 60; alias: MAX_TIME)
 #   MAX_POLLS                      Maximum poll requests (default: 120)
-#   POLL_INTERVAL_SECONDS          Optional fixed sleep between polls (default: server poll_after_seconds or 5)
+#   POLL_INTERVAL_SECONDS          Optional fixed sleep between polls (>= 0; default: server poll_after_seconds or 5)
 #   DRY_RUN=1                      Print endpoint and payload without calling the API
 
 TASK_KIND="${TASK_KIND:-video}"
 BASE_URL="${BEATAPI_BASE_URL:-https://api.beatapi.io}"
 BASE_URL="${BASE_URL%/}"
-CONNECT_TIMEOUT_SECONDS="${CONNECT_TIMEOUT_SECONDS:-10}"
-REQUEST_TIMEOUT_SECONDS="${REQUEST_TIMEOUT_SECONDS:-60}"
+CONNECT_TIMEOUT_SECONDS="${CONNECT_TIMEOUT_SECONDS:-${CONNECT_TIMEOUT:-10}}"
+REQUEST_TIMEOUT_SECONDS="${REQUEST_TIMEOUT_SECONDS:-${MAX_TIME:-60}}"
 MAX_POLLS="${MAX_POLLS:-120}"
 USER_POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS-}"
 DEFAULT_POLL_INTERVAL_SECONDS="5"
+
+POSITIVE_NUMBER_REGEX='^([0-9]*[1-9][0-9]*([.][0-9]+)?|0+[.][0-9]*[1-9][0-9]*)$'
 
 if ! [[ "${MAX_POLLS}" =~ ^[1-9][0-9]*$ ]]; then
   echo "Invalid MAX_POLLS=${MAX_POLLS}. Must be a positive integer." >&2
   exit 1
 fi
 
-if ! [[ "${CONNECT_TIMEOUT_SECONDS}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-  echo "Invalid CONNECT_TIMEOUT_SECONDS=${CONNECT_TIMEOUT_SECONDS}. Must be a positive number." >&2
+if ! [[ "${CONNECT_TIMEOUT_SECONDS}" =~ ${POSITIVE_NUMBER_REGEX} ]]; then
+  echo "Invalid CONNECT_TIMEOUT_SECONDS=${CONNECT_TIMEOUT_SECONDS}. Must be strictly greater than 0." >&2
   exit 1
 fi
 
-if ! [[ "${REQUEST_TIMEOUT_SECONDS}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-  echo "Invalid REQUEST_TIMEOUT_SECONDS=${REQUEST_TIMEOUT_SECONDS}. Must be a positive number." >&2
+if ! [[ "${REQUEST_TIMEOUT_SECONDS}" =~ ${POSITIVE_NUMBER_REGEX} ]]; then
+  echo "Invalid REQUEST_TIMEOUT_SECONDS=${REQUEST_TIMEOUT_SECONDS}. Must be strictly greater than 0." >&2
   exit 1
 fi
 

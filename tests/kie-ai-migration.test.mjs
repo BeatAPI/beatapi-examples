@@ -1008,3 +1008,347 @@ test("migration guide and n8n README document lifecycles, failover state machine
 	assert.match(n8nReadme, /nano-banana-2/);
 	assert.match(n8nReadme, /seedance-2\.5/);
 });
+
+test("R1: never fails over after primary submission succeeds (poll DNS error) or on plain message ENOTFOUND", async () => {
+	let beatapiCreates = 0;
+	const spyClient = new BeatAPIClient({
+		apiKey: "sk_test",
+		fetchImpl: async (_url, init) => {
+			if (init.method === "POST") beatapiCreates += 1;
+			return jsonResponse(201, { data: { id: "task_should_not_exist", status: "queued" } });
+		},
+		sleep: async () => {},
+		random: () => 0,
+	});
+
+	const realDnsError = new TypeError("fetch failed", {
+		cause: Object.assign(new Error("getaddrinfo ENOTFOUND api.kie.ai"), {
+			code: "ENOTFOUND",
+		}),
+	});
+
+	// Submit succeeds with taskId, then poll hits a real DNS ENOTFOUND -> 0 BeatAPI creates, preserves taskId
+	await assert.rejects(
+		() =>
+			runMediaTaskWithFallback({
+				submitPrimary: async () => ({ taskId: "kie_accepted_999" }),
+				pollPrimary: async () => {
+					throw realDnsError;
+				},
+				kieJob: { model: "seedance-2.5", input: { prompt: "Night market." } },
+				beatapiClient: spyClient,
+				allowUncertainFallback: true,
+			}),
+		(err) => {
+			assert.equal(err, realDnsError);
+			assert.equal(err.taskId, "kie_accepted_999");
+			assert.equal(err.phase, "poll");
+			return true;
+		},
+	);
+	assert.equal(beatapiCreates, 0);
+
+	// Plain application Error containing "ENOTFOUND" text without a socket code -> 0 BeatAPI creates
+	const fakeMsgError = new Error("unexpected ENOTFOUND in response");
+	assert.equal(classifyPrimaryFailure(fakeMsgError), "non_retryable");
+	assert.equal(isPreSubmitNetworkFailure(fakeMsgError), false);
+	await assert.rejects(
+		() =>
+			runMediaTaskWithFallback({
+				primaryRunner: async () => {
+					throw fakeMsgError;
+				},
+				kieJob: { model: "seedance-2.5", input: { prompt: "Night market." } },
+				beatapiClient: spyClient,
+				allowUncertainFallback: true,
+			}),
+		(err) => err === fakeMsgError,
+	);
+	assert.equal(beatapiCreates, 0);
+});
+
+test("R2: allowUncertainFallback enforces strict boolean type and prevents string 'false' failover", async () => {
+	let beatapiCreates = 0;
+	const spyClient = new BeatAPIClient({
+		apiKey: "sk_test",
+		fetchImpl: async (_url, init) => {
+			if (init.method === "POST") {
+				beatapiCreates += 1;
+				return jsonResponse(201, { data: { id: "task_r2_1", status: "queued" } });
+			}
+			return jsonResponse(200, {
+				data: {
+					id: "task_r2_1",
+					status: "succeeded",
+					output: { url: "https://media.example.com/r2.mp4" },
+				},
+			});
+		},
+		sleep: async () => {},
+		random: () => 0,
+	});
+
+	const readTimeout = Object.assign(new Error("read ETIMEDOUT"), { code: "ETIMEDOUT" });
+	const job = { model: "seedance-2.5", input: { prompt: "Night market." } };
+
+	// 1) Default (undefined) -> 0 creates
+	await assert.rejects(
+		() =>
+			runMediaTaskWithFallback({
+				primaryRunner: async () => {
+					throw readTimeout;
+				},
+				kieJob: job,
+				beatapiClient: spyClient,
+			}),
+		UncertainFallbackError,
+	);
+	assert.equal(beatapiCreates, 0);
+
+	// 2) Boolean false -> 0 creates
+	await assert.rejects(
+		() =>
+			runMediaTaskWithFallback({
+				primaryRunner: async () => {
+					throw readTimeout;
+				},
+				kieJob: job,
+				beatapiClient: spyClient,
+				allowUncertainFallback: false,
+			}),
+		UncertainFallbackError,
+	);
+	assert.equal(beatapiCreates, 0);
+
+	// 3) String "false" (or any non-boolean) -> immediate TypeError, 0 creates
+	for (const badFlag of ["false", "true", 1, 0, null]) {
+		await assert.rejects(
+			() =>
+				runMediaTaskWithFallback({
+					primaryRunner: async () => {
+						throw readTimeout;
+					},
+					kieJob: job,
+					beatapiClient: spyClient,
+					allowUncertainFallback: badFlag,
+				}),
+			TypeError,
+		);
+	}
+	assert.equal(beatapiCreates, 0);
+
+	// 4) Boolean true -> 1 create
+	const outcome = await runMediaTaskWithFallback({
+		primaryRunner: async () => {
+			throw readTimeout;
+		},
+		kieJob: job,
+		beatapiClient: spyClient,
+		allowUncertainFallback: true,
+		pollOptions: { intervalMs: 1, maxAttempts: 3 },
+	});
+	assert.equal(outcome.provider, "beatapi");
+	assert.equal(beatapiCreates, 1);
+});
+
+test("R3: validates seedance-2.5 draft_task_id, kling-v3 multi_prompt, gpt-image-2 size, kling-v4 keep_original_sound, and Unicode code-point length", () => {
+	const draftId = `task_${"A1b2C3d4".repeat(4)}`;
+
+	// 1) seedance-2.5 draft-to-final without prompt passes; with prompt or invalid resolution fails
+	const draftFinal = mapKieInputToBeatAPI(
+		{
+			model: "seedance-2.5",
+			input: {
+				draft_task_id: draftId,
+				resolution: "1080p",
+				output_format: "mp4",
+				return_last_frame: true,
+			},
+		},
+		{ kind: "video" },
+	);
+	assert.equal(draftFinal.body.prompt, undefined);
+	assert.equal(draftFinal.body.draft_task_id, draftId);
+	assert.equal(draftFinal.body.resolution, "1080p");
+
+	assert.throws(
+		() =>
+			mapKieInputToBeatAPI(
+				{
+					model: "seedance-2.5",
+					input: { draft_task_id: draftId, prompt: "Should be forbidden", resolution: "1080p" },
+				},
+				{ kind: "video" },
+			),
+		/does not accept "prompt"/,
+	);
+	assert.throws(
+		() =>
+			mapKieInputToBeatAPI(
+				{
+					model: "seedance-2.5",
+					input: { draft_task_id: draftId, resolution: "720p" },
+				},
+				{ kind: "video" },
+			),
+		/only accepts resolution 1080p or 4K/,
+	);
+	assert.throws(
+		() =>
+			mapKieInputToBeatAPI(
+				{
+					model: "seedance-2.5",
+					input: { draft_task_id: draftId, duration: 5 },
+				},
+				{ kind: "video" },
+			),
+		/cannot be sent with "draft_task_id"/,
+	);
+
+	// 2) kling-v3 multi_prompt nested item validation and total duration sum
+	const validMultiShot = mapKieInputToBeatAPI(
+		{
+			model: "kling-v3",
+			input: {
+				prompt: "Two-shot transition.",
+				multi_shots: true,
+				duration: 6,
+				multi_prompt: [
+					{ prompt: "Opening wide establishing shot.", duration: 2 },
+					{ prompt: "Close-up pan across lantern.", duration: 4 },
+				],
+			},
+		},
+		{ kind: "video" },
+	);
+	assert.equal(validMultiShot.body.multi_prompt.length, 2);
+	assertOpenAPIValid("video", validMultiShot.body);
+
+	assert.throws(
+		() =>
+			mapKieInputToBeatAPI(
+				{
+					model: "kling-v3",
+					input: { prompt: "Test", multi_prompt: [{ prompt: "Missing duration" }] },
+				},
+				{ kind: "video" },
+			),
+		/multi_prompt\[0\]\.duration must be an integer/,
+	);
+	assert.throws(
+		() =>
+			mapKieInputToBeatAPI(
+				{
+					model: "kling-v3",
+					input: {
+						prompt: "Test",
+						duration: 5,
+						multi_prompt: [{ prompt: "Shot", duration: 3, extra: true }],
+					},
+				},
+				{ kind: "video" },
+			),
+		/Unexpected field "extra"/,
+	);
+	assert.throws(
+		() =>
+			mapKieInputToBeatAPI(
+				{
+					model: "kling-v3",
+					input: {
+						prompt: "Test",
+						duration: 6,
+						multi_prompt: [{ prompt: "Shot", duration: 4 }],
+					},
+				},
+				{ kind: "video" },
+			),
+		/must sum to 6s/,
+	);
+
+	// 3) gpt-image-2 size constraints and kling-v4 keep_original_sound dependency
+	const validSize = mapKieInputToBeatAPI(
+		{ model: "gpt-image-2", input: { prompt: "Poster.", size: "1536x1024" } },
+		{ kind: "image" },
+	);
+	assert.equal(validSize.body.size, "1536x1024");
+	assertOpenAPIValid("image", validSize.body);
+
+	for (const badSize of ["1x1", "1000x1000", "512x512", "3840x2560", "2400x640"]) {
+		assert.throws(
+			() =>
+				mapKieInputToBeatAPI(
+					{ model: "gpt-image-2", input: { prompt: "Poster.", size: badSize } },
+					{ kind: "image" },
+				),
+			/Invalid size/,
+		);
+	}
+
+	assert.throws(
+		() =>
+			mapKieInputToBeatAPI(
+				{ model: "kling-v4", input: { prompt: "Test", keep_original_sound: true } },
+				{ kind: "video" },
+			),
+		/requires "reference_videos" when "keep_original_sound" is true/,
+	);
+	const validKeepSound = mapKieInputToBeatAPI(
+		{
+			model: "kling-v4",
+			input: {
+				prompt: "Keep @video_1 audio.",
+				reference_videos: ["https://cdn.beatapi.io/samples/ref.mp4"],
+				keep_original_sound: true,
+			},
+		},
+		{ kind: "video" },
+	);
+	assert.equal(validKeepSound.body.keep_original_sound, true);
+	assertOpenAPIValid("video", validKeepSound.body);
+
+	// 4) Non-BMP Unicode code-point length: 3000 astral emojis have UTF-16 length 6000, code-point length 3000
+	const emoji3000 = "🚀".repeat(3000);
+	assert.equal(emoji3000.length, 6000);
+	const mappedEmoji = mapKieInputToBeatAPI(
+		{ model: "seedance-2.5", input: { prompt: emoji3000 } },
+		{ kind: "video" },
+	);
+	assert.equal(Array.from(mappedEmoji.body.prompt).length, 3000);
+
+	assert.throws(
+		() =>
+			mapKieInputToBeatAPI(
+				{ model: "seedance-2.5", input: { prompt: "🚀".repeat(5001) } },
+				{ kind: "video" },
+			),
+		/at most 5000 Unicode characters/,
+	);
+});
+
+test("R4: cURL kie-ai-fallback.sh rejects zero connect/request timeouts immediately", async () => {
+	const badEnvCases = [
+		{ CONNECT_TIMEOUT: "0" },
+		{ CONNECT_TIMEOUT_SECONDS: "0.0" },
+		{ MAX_TIME: "0.0" },
+		{ REQUEST_TIMEOUT_SECONDS: "0.00" },
+	];
+
+	for (const extraEnv of badEnvCases) {
+		await assert.rejects(
+			() =>
+				execFileAsync("bash", ["examples/curl/kie-ai-fallback.sh"], {
+					env: {
+						PATH: process.env.PATH,
+						DRY_RUN: "1",
+						...extraEnv,
+					},
+				}),
+			(err) => {
+				assert.notEqual(err.code, 0);
+				assert.match(err.stderr, /strictly greater than 0/);
+				return true;
+			},
+		);
+	}
+});

@@ -69,16 +69,20 @@ failures into three states before falling back:
    `ECONNREFUSED`, `EHOSTUNREACH`, `ENETUNREACH`, connect timeout before
    request transmission): the request never reached the primary provider.
    **Automatically fail over to BeatAPI.**
-2. **Upstream already returned a `taskId`**: the job was accepted on the
-   primary provider. **Stay on the primary provider and keep polling**—do not
-   create a second paid task on BeatAPI.
+2. **Upstream already returned a `taskId` (or entered the polling phase)**: the
+   job was accepted on the primary provider. **Stay on the primary provider and
+   keep polling**—do not create a second paid task on BeatAPI even if a later
+   poll hits a DNS error. Prefer splitting `submitPrimary` + `pollPrimary`
+   (`submit_primary` + `poll_primary` in Python) so the runner enforces this
+   phase boundary automatically.
 3. **Uncertain submission outcome** (HTTP `5xx`, read/response timeout
    `ETIMEDOUT`, connection reset `ECONNRESET`): the primary provider may have
    already accepted and billed the task. **Do not automatically submit a second
    job to BeatAPI by default.** Reconcile by business/idempotency key first, or
-   explicitly opt in (`allowUncertainFallback: true` /
-   `--allow-uncertain-fallback`) only when you intentionally accept
-   duplicate-billing risk.
+   explicitly opt in with a strict boolean (`allowUncertainFallback: true` /
+   `allow_uncertain_fallback=True` / `--allow-uncertain-fallback`) only when
+   you intentionally accept duplicate-billing risk. Non-boolean values such as
+   the string `"false"` raise `TypeError`.
 4. **Never fail over on HTTP `4xx` or caller cancellation**:
    - HTTP `400`, `401`, `403`, `404`, `422` are validation or auth errors—return
      them to the caller (even if the error message text happens to mention
