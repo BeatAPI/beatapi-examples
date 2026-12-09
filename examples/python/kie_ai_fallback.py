@@ -919,15 +919,28 @@ def run_media_task_with_fallback(
             primary_result = primary_runner(kie_job)
             return {"provider": "primary", "result": primary_result}
         except Exception as error:
-            classification = classify_primary_failure(error)
+            raw_classification = classify_primary_failure(error)
+            has_explicit_pre_submit_phase = (
+                getattr(error, "phase", None) == "pre_submit"
+                or getattr(error, "pre_submit", False) is True
+                or getattr(error, "preSubmit", False) is True
+            )
+            classification = (
+                "uncertain_submission"
+                if raw_classification == "pre_submit_network"
+                and not has_explicit_pre_submit_phase
+                else raw_classification
+            )
             if classification == "pre_submit_network":
                 pass
             elif classification == "uncertain_submission":
                 if allow_uncertain_fallback is not True:
                     raise UncertainFallbackError(
-                        "Primary provider failed with an uncertain outcome (5xx/timeout/reset). "
-                        "Reconcile with the primary provider before retrying, or pass "
-                        "allow_uncertain_fallback=True to accept duplicate-billing risk.",
+                        "Primary runner failed with an uncertain submission state "
+                        "(5xx/timeout/reset, or network/DNS error without explicit phase='pre_submit'). "
+                        "Use submit_primary/poll_primary to isolate submission, mark pre-submit failures "
+                        "with error.phase = 'pre_submit', or pass allow_uncertain_fallback=True to accept "
+                        "duplicate-billing risk.",
                         cause=error,
                         classification=classification,
                     ) from error

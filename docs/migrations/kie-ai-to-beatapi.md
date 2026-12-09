@@ -74,7 +74,10 @@ failures into three states before falling back:
    keep polling**—do not create a second paid task on BeatAPI even if a later
    poll hits a DNS error. Prefer splitting `submitPrimary` + `pollPrimary`
    (`submit_primary` + `poll_primary` in Python) so the runner enforces this
-   phase boundary automatically.
+   phase boundary automatically; the legacy single-callback `primaryRunner` /
+   `primary_runner` conservatively treats unphased raw DNS errors as uncertain
+   (no automatic failover) unless explicitly marked `phase: "pre_submit"` /
+   `preSubmit: true`.
 3. **Uncertain submission outcome** (HTTP `5xx`, read/response timeout
    `ETIMEDOUT`, connection reset `ECONNRESET`): the primary provider may have
    already accepted and billed the task. **Do not automatically submit a second

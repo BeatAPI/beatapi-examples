@@ -950,14 +950,21 @@ export async function runMediaTaskWithFallback({
 			const primaryResult = await primaryRunner(kieJob);
 			return { provider: "primary", result: primaryResult };
 		} catch (error) {
-			const classification = classifyPrimaryFailure(error);
+			const rawClassification = classifyPrimaryFailure(error);
+			const hasExplicitPreSubmitPhase =
+				error?.phase === "pre_submit" || error?.preSubmit === true;
+			const classification =
+				rawClassification === "pre_submit_network" && !hasExplicitPreSubmitPhase
+					? "uncertain_submission"
+					: rawClassification;
+
 			if (classification === "pre_submit_network") {
-				// Safe to fail over: proven socket/DNS failure before upstream receipt.
+				// Safe to fail over: explicitly marked pre_submit + proven socket/DNS code.
 			} else if (classification === "uncertain_submission") {
 				if (allowUncertainFallback !== true) {
 					throw new UncertainFallbackError(
-						"Primary provider failed with an uncertain outcome (5xx/timeout/reset). " +
-							"Reconcile with the primary provider before retrying, or pass allowUncertainFallback: true to accept duplicate-billing risk.",
+						"Primary runner failed with an uncertain submission state (5xx/timeout/reset, or network/DNS error without explicit phase='pre_submit'). " +
+							"Use submitPrimary/pollPrimary to isolate submission, mark pre-submit failures with error.phase = 'pre_submit', or pass allowUncertainFallback: true to accept duplicate-billing risk.",
 						{ cause: error, classification },
 					);
 				}

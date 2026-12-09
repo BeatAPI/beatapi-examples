@@ -434,8 +434,11 @@ test("falls back to BeatAPI only on proven pre-submit network failures (ENOTFOUN
 	assert.equal(isNetworkOrDnsFailure(dnsError), true);
 
 	const outcome = await runMediaTaskWithFallback({
-		primaryRunner: async () => {
+		submitPrimary: async () => {
 			throw dnsError;
+		},
+		pollPrimary: async () => {
+			throw new Error("pollPrimary must not be called when submitPrimary fails");
 		},
 		kieJob: {
 			model: "seedance-2.5",
@@ -455,6 +458,71 @@ test("falls back to BeatAPI only on proven pre-submit network failures (ENOTFOUN
 	assert.equal(requests[0].url, "https://api.beatapi.io/v1/videos/tasks");
 	assert.equal(requests[0].idempotencyKey, "fallback-idem-1");
 	assert.equal(requests[1].url, "https://api.beatapi.io/v1/tasks/task_fallback_1");
+});
+
+test("R1 legacy single-callback primaryRunner blocks unphased DNS errors by default and only fails over when phase='pre_submit'", async () => {
+	let beatapiCreates = 0;
+	const client = new BeatAPIClient({
+		apiKey: "sk_test",
+		fetchImpl: async (_url, init) => {
+			if (init.method === "POST") {
+				beatapiCreates += 1;
+				return jsonResponse(201, { data: { id: "task_legacy_1", status: "queued" } });
+			}
+			return jsonResponse(200, {
+				data: {
+					id: "task_legacy_1",
+					status: "succeeded",
+					output: { url: "https://media.example.com/legacy.mp4" },
+				},
+			});
+		},
+		sleep: async () => {},
+		random: () => 0,
+	});
+
+	// 1) Legacy primaryRunner accepts upstream then hits an unphased raw DNS error -> 0 BeatAPI creates
+	let primaryAccepted = 0;
+	const unphasedDnsError = new TypeError("fetch failed", {
+		cause: Object.assign(new Error("getaddrinfo ENOTFOUND api.kie.ai"), {
+			code: "ENOTFOUND",
+		}),
+	});
+	await assert.rejects(
+		() =>
+			runMediaTaskWithFallback({
+				primaryRunner: async () => {
+					primaryAccepted += 1;
+					throw unphasedDnsError;
+				},
+				kieJob: { model: "seedance-2.5", input: { prompt: "Night market." } },
+				beatapiClient: client,
+			}),
+		UncertainFallbackError,
+	);
+	assert.equal(primaryAccepted, 1);
+	assert.equal(beatapiCreates, 0);
+
+	// 2) Legacy primaryRunner explicitly marks phase: 'pre_submit' + real DNS code -> 1 BeatAPI create
+	const explicitPreSubmitDns = Object.assign(
+		new TypeError("fetch failed", {
+			cause: Object.assign(new Error("getaddrinfo ENOTFOUND api.kie.ai"), {
+				code: "ENOTFOUND",
+			}),
+		}),
+		{ phase: "pre_submit" },
+	);
+	const outcome = await runMediaTaskWithFallback({
+		primaryRunner: async () => {
+			throw explicitPreSubmitDns;
+		},
+		kieJob: { model: "seedance-2.5", input: { prompt: "Night market." } },
+		beatapiClient: client,
+		pollOptions: { intervalMs: 1, maxAttempts: 3 },
+	});
+	assert.equal(outcome.provider, "beatapi");
+	assert.equal(outcome.outputUrl, "https://media.example.com/legacy.mp4");
+	assert.equal(beatapiCreates, 1);
 });
 
 test("never fails over on 4xx (even with 'network error' text), AbortError, or accepted upstream taskId", async () => {

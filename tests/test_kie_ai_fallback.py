@@ -318,7 +318,10 @@ class KieAiFallbackTests(unittest.TestCase):
                 "input": {"prompt": "Rain-lit night market.", "duration": 5},
             },
             kind="video",
-            primary_runner=lambda _job: (_ for _ in ()).throw(dns_error),
+            submit_primary=lambda _job: (_ for _ in ()).throw(dns_error),
+            poll_primary=lambda _tid: (_ for _ in ()).throw(
+                AssertionError("poll_primary must not run after submit_primary fails")
+            ),
             beatapi_client=client,
             idempotency_key="py-idem-1",
             interval_seconds=0.01,
@@ -338,6 +341,61 @@ class KieAiFallbackTests(unittest.TestCase):
             requests[1][1],
             "https://api.beatapi.io/v1/tasks/task_py_1",
         )
+
+    def test_r1_legacy_primary_runner_requires_explicit_pre_submit_phase_for_dns_failover(self):
+        creates = {"count": 0}
+
+        def transport(request):
+            if request.method == "POST":
+                creates["count"] += 1
+                return Response(201, {"data": {"id": "task_legacy_py", "status": "queued"}})
+            return Response(
+                200,
+                {
+                    "data": {
+                        "id": "task_legacy_py",
+                        "status": "succeeded",
+                        "output": {"url": "https://media.example.com/legacy_py.mp4"},
+                    }
+                },
+            )
+
+        client = BeatAPIClient(
+            api_key="sk_test",
+            transport=transport,
+            sleep=lambda _s: None,
+            random=lambda: 0.0,
+        )
+
+        # 1) Legacy primary_runner accepts then hits unphased raw gaierror -> 0 BeatAPI creates
+        primary_accepted = {"count": 0}
+
+        def legacy_accept_then_dns(_job):
+            primary_accepted["count"] += 1
+            raise socket.gaierror(8, "nodename nor servname provided, or not known")
+
+        with self.assertRaises(UncertainFallbackError):
+            run_media_task_with_fallback(
+                kie_job={"model": "seedance-2.5", "input": {"prompt": "Night market."}},
+                primary_runner=legacy_accept_then_dns,
+                beatapi_client=client,
+            )
+        self.assertEqual(primary_accepted["count"], 1)
+        self.assertEqual(creates["count"], 0)
+
+        # 2) Legacy primary_runner explicitly marks phase='pre_submit' + real gaierror -> 1 BeatAPI create
+        pre_submit_dns = socket.gaierror(8, "nodename nor servname provided, or not known")
+        setattr(pre_submit_dns, "phase", "pre_submit")
+        outcome = run_media_task_with_fallback(
+            kie_job={"model": "seedance-2.5", "input": {"prompt": "Night market."}},
+            primary_runner=lambda _job: (_ for _ in ()).throw(pre_submit_dns),
+            beatapi_client=client,
+            interval_seconds=0.01,
+            max_attempts=3,
+        )
+        self.assertEqual(outcome["provider"], "beatapi")
+        self.assertEqual(outcome["output_url"], "https://media.example.com/legacy_py.mp4")
+        self.assertEqual(creates["count"], 1)
 
     def test_blocks_4xx_abort_accepted_task_and_default_uncertain_fallback(self):
         calls = {"count": 0}
