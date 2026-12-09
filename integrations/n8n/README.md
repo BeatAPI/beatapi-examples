@@ -10,10 +10,14 @@ Trigger
   -> If succeeded/failed, finish; otherwise loop to Wait
 ```
 
-For a ready-to-import bounded polling workflow, download
-[`beatapi-music-video.json`](./beatapi-music-video.json) and import it into n8n.
-It checks at most 120 times at ten-second intervals and fails explicitly when
-the polling window is exhausted.
+For a ready-to-import bounded polling workflow, choose one of the built-in
+HTTP Request templates (no community node installation required):
+
+- [`beatapi-music-video.json`](./beatapi-music-video.json) — Music Video workflow (`POST /v1/music-video/tasks`).
+- [`beatapi-kie-ai-migration.json`](./beatapi-kie-ai-migration.json) — Drop-in Kie.ai Market replacement for image (`POST /v1/images/tasks`) and video (`POST /v1/videos/tasks`) pipelines, with bounded polling and direct `output_url` extraction. See also the [Kie.ai to BeatAPI migration guide](../../docs/migrations/kie-ai-to-beatapi.md).
+
+Both templates check at most 120 times at ten-second intervals and fail
+explicitly when the polling window is exhausted.
 
 Create an n8n Header Auth credential:
 
