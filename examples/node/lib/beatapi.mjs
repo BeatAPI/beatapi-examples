@@ -101,6 +101,22 @@ export class BeatAPIClient {
 		});
 	}
 
+	createImageTask(input, { idempotencyKey } = {}) {
+		return this.request("/v1/images/tasks", {
+			method: "POST",
+			body: input,
+			headers: idempotencyKey ? { "idempotency-key": idempotencyKey } : {},
+		});
+	}
+
+	createVideoTask(input, { idempotencyKey } = {}) {
+		return this.request("/v1/videos/tasks", {
+			method: "POST",
+			body: input,
+			headers: idempotencyKey ? { "idempotency-key": idempotencyKey } : {},
+		});
+	}
+
 	createMusicVideoTask(input) {
 		return this.request("/v1/music-video/tasks", {
 			method: "POST",

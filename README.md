@@ -174,6 +174,7 @@ published launch checks are complete.
 | Upload a file | [`upload-file.sh`](examples/curl/upload-file.sh) | [`upload-file.mjs`](examples/node/upload-file.mjs) | [`upload_file.py`](examples/python/upload_file.py) |
 | Receive webhooks | — | [`webhook-server.mjs`](examples/node/webhook-server.mjs) | — |
 | Realtime session lifecycle | [`realtime-session.sh`](examples/curl/realtime-session.sh) | [`realtime-session.mjs`](examples/node/realtime-session.mjs) | [`realtime_session.py`](examples/python/realtime_session.py) |
+| Kie.ai migration & fallback | [`kie-ai-fallback.sh`](examples/curl/kie-ai-fallback.sh) | [`kie-ai-fallback.mjs`](examples/node/kie-ai-fallback.mjs) | [`kie_ai_fallback.py`](examples/python/kie_ai_fallback.py) |
 
 The browser-side SDK handoff is shown in
 [`examples/browser/realtime-video.ts`](examples/browser/realtime-video.ts).
@@ -305,7 +306,8 @@ node examples/node/webhook-server.mjs
 ## Integration guides
 
 - [Muse Hosted MCP connector](integrations/muse/README.md)
-- [n8n guide and importable bounded-polling workflow](integrations/n8n/README.md)
+- [n8n guide and importable bounded-polling workflows](integrations/n8n/README.md)
+- [Kie.ai to BeatAPI migration & serverless fallback guide](docs/migrations/kie-ai-to-beatapi.md)
 - [Postman](integrations/postman/README.md)
 - [Sanitized response fixtures](fixtures/)
 - [Production API reference](https://docs.beatapi.io/)

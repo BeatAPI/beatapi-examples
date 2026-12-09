@@ -121,6 +121,34 @@ class BeatAPIClient:
             raise ValueError("Unknown Web action.")
         return self.request(f"/v1/web/{action}", method="POST", body=input_data, raw=True)
 
+    def create_image_task(
+        self,
+        input_data: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
+        return self.request(
+            "/v1/images/tasks",
+            method="POST",
+            body=input_data,
+            headers=headers,
+        )
+
+    def create_video_task(
+        self,
+        input_data: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
+        return self.request(
+            "/v1/videos/tasks",
+            method="POST",
+            body=input_data,
+            headers=headers,
+        )
+
     def create_music_video_task(self, input_data: dict[str, Any]) -> dict[str, Any]:
         return self.request(
             "/v1/music-video/tasks",
