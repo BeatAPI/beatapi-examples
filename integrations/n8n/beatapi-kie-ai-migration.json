@@ -43,20 +43,32 @@
             {
               "id": "b1b2c3d4-2222-4000-8000-000000000005",
               "name": "aspect_ratio",
-              "value": "16:9",
+              "value": "",
               "type": "string"
             },
             {
               "id": "b1b2c3d4-2222-4000-8000-000000000006",
               "name": "resolution",
-              "value": "720p",
+              "value": "",
               "type": "string"
             },
             {
               "id": "b1b2c3d4-2222-4000-8000-000000000007",
               "name": "duration",
-              "value": 5,
-              "type": "number"
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "b1b2c3d4-2222-4000-8000-000000000008",
+              "name": "output_format",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "b1b2c3d4-2222-4000-8000-000000000009",
+              "name": "generate_audio",
+              "value": "",
+              "type": "string"
             }
           ]
         },
@@ -73,7 +85,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const item = $input.first().json;\nconst endpointKind = item.endpoint_kind === 'images' ? 'images' : 'videos';\nconst body = {\n  model: item.model,\n  prompt: item.prompt,\n};\n\nif (typeof item.image_url === 'string' && item.image_url.trim().startsWith('https://')) {\n  body.images = [item.image_url.trim()];\n}\nif (item.aspect_ratio) {\n  body.aspect_ratio = item.aspect_ratio;\n}\nif (item.resolution) {\n  body.resolution = item.resolution;\n}\nif (endpointKind === 'videos' && item.duration !== undefined && item.duration !== '' && item.model !== 'veo-3.1') {\n  body.duration = Number(item.duration);\n}\n\nreturn [{ json: { endpoint_kind: endpointKind, body } }];"
+        "jsCode": "const item = $input.first().json;\nconst rawKind = String(item.media_kind || item.endpoint_kind || '').trim().toLowerCase();\nif (rawKind !== 'videos' && rawKind !== 'images' && rawKind !== 'video' && rawKind !== 'image') {\n  throw new Error(`Invalid endpoint_kind/media_kind: \"${rawKind}\". Use \"videos\" or \"images\".`);\n}\nconst endpointKind = rawKind.startsWith('image') ? 'images' : 'videos';\n\nconst model = typeof item.model === 'string' ? item.model.trim() : '';\nconst prompt = typeof item.prompt === 'string' ? item.prompt.trim() : '';\nif (!model) throw new Error('model is required.');\nif (!prompt) throw new Error('prompt is required.');\n\nconst body = { model, prompt };\n\nconst imageUrl = typeof item.image_url === 'string' ? item.image_url.trim() : '';\nif (imageUrl) {\n  if (!imageUrl.startsWith('https://')) {\n    throw new Error('image_url must be a public https:// URL.');\n  }\n  body.images = [imageUrl];\n}\n\nconst aspectRatio = typeof item.aspect_ratio === 'string' ? item.aspect_ratio.trim() : '';\nif (aspectRatio) {\n  if (model === 'kling-v4' && body.images) {\n    throw new Error('kling-v4 does not accept aspect_ratio when images is provided.');\n  }\n  body.aspect_ratio = aspectRatio;\n}\n\nconst resolution = typeof item.resolution === 'string' ? item.resolution.trim() : '';\nif (resolution) {\n  const videoOnlyResolutions = new Set(['480p', '720p', '768p', '1080p', 'std', 'pro']);\n  if (endpointKind === 'images' && videoOnlyResolutions.has(resolution)) {\n    throw new Error(`Resolution \"${resolution}\" is not valid for image models (use 1K, 2K, 4K, or leave blank for model defaults).`);\n  }\n  if (model === 'kling-v3' && !['std', 'pro'].includes(resolution)) {\n    throw new Error(`kling-v3 only supports resolution \"std\" or \"pro\" (got \"${resolution}\").`);\n  }\n  if (model === 'minimax-h3' && !['480p', '768p', '1080p', '2K'].includes(resolution)) {\n    throw new Error(`minimax-h3 only supports resolution 480p, 768p, 1080p, or 2K (got \"${resolution}\").`);\n  }\n  body.resolution = resolution;\n}\n\nif (endpointKind === 'videos') {\n  const rawDuration = item.duration;\n  if (rawDuration !== undefined && rawDuration !== null && String(rawDuration).trim() !== '') {\n    if (model === 'veo-3.1') {\n      throw new Error('veo-3.1 does not accept a duration parameter.');\n    }\n    if (typeof rawDuration === 'boolean' || !/^[1-9][0-9]*$/.test(String(rawDuration).trim())) {\n      throw new Error(`duration must be a positive integer (got ${JSON.stringify(rawDuration)}).`);\n    }\n    const duration = Number.parseInt(String(rawDuration).trim(), 10);\n    if (model === 'minimax-h3' && body.resolution === '2K' && duration > 15) {\n      throw new Error(`minimax-h3 at 2K resolution supports duration up to 15s (got ${duration}s).`);\n    }\n    body.duration = duration;\n  }\n\n  const rawAudio = item.generate_audio;\n  if (rawAudio !== undefined && rawAudio !== null && String(rawAudio).trim() !== '') {\n    if (model !== 'seedance-2.5' && model !== 'seedance-2') {\n      throw new Error(`generate_audio is only supported on seedance-2 and seedance-2.5 (got \"${model}\").`);\n    }\n    const normalizedAudio = typeof rawAudio === 'boolean' ? rawAudio : String(rawAudio).trim().toLowerCase();\n    if (normalizedAudio !== true && normalizedAudio !== false && normalizedAudio !== 'true' && normalizedAudio !== 'false') {\n      throw new Error(`generate_audio must be true or false (got ${JSON.stringify(rawAudio)}).`);\n    }\n    body.generate_audio = normalizedAudio === true || normalizedAudio === 'true';\n  }\n}\n\nconst outputFormat = typeof item.output_format === 'string' ? item.output_format.trim() : '';\nif (outputFormat) {\n  if (model === 'gpt-image-2' || model === 'seedream-5-lite') {\n    throw new Error(`Model \"${model}\" does not accept output_format.`);\n  }\n  body.output_format = outputFormat;\n}\n\nreturn [{ json: { endpoint_kind: endpointKind, body } }];"
       },
       "id": "a1b2c3d4-1111-4000-8000-000000000003",
       "name": "Build BeatAPI Request",
@@ -106,7 +118,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const taskId = $input.first().json.data.id;\nreturn Array.from({ length: 120 }, (_, index) => ({\n  json: {\n    task_id: taskId,\n    attempt: index + 1,\n  },\n}));"
+        "jsCode": "const taskId = $input.first().json?.data?.id;\nif (typeof taskId !== 'string' || !taskId.trim()) {\n  throw new Error('Create BeatAPI Task response is missing a non-empty data.id.');\n}\nreturn Array.from({ length: 120 }, (_, index) => ({\n  json: {\n    task_id: taskId.trim(),\n    attempt: index + 1,\n  },\n}));"
       },
       "id": "a1b2c3d4-1111-4000-8000-000000000005",
       "name": "Create 120 Poll Attempts",
@@ -119,6 +131,7 @@
     },
     {
       "parameters": {
+        "batchSize": 1,
         "options": {}
       },
       "id": "a1b2c3d4-1111-4000-8000-000000000006",
@@ -132,7 +145,8 @@
     },
     {
       "parameters": {
-        "amount": 10
+        "amount": 10,
+        "unit": "seconds"
       },
       "id": "a1b2c3d4-1111-4000-8000-000000000007",
       "name": "Wait 10 Seconds",
@@ -140,7 +154,7 @@
       "typeVersion": 1.1,
       "position": [
         300,
-        260
+        280
       ],
       "webhookId": "c1b2c3d4-3333-4000-8000-000000000007"
     },
@@ -157,7 +171,7 @@
       "typeVersion": 4.2,
       "position": [
         540,
-        260
+        280
       ]
     },
     {
@@ -178,28 +192,53 @@
                 "type": "string",
                 "operation": "equals"
               }
-            },
-            {
-              "id": "d1b2c3d4-4444-4000-8000-000000000002",
-              "leftValue": "={{ $json.data.status }}",
-              "rightValue": "failed",
-              "operator": {
-                "type": "string",
-                "operation": "equals"
-              }
             }
           ],
-          "combinator": "or"
+          "combinator": "and"
         },
         "options": {}
       },
       "id": "a1b2c3d4-1111-4000-8000-000000000009",
-      "name": "Task Finished?",
+      "name": "Task Succeeded?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
         780,
-        260
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "d1b2c3d4-4444-4000-8000-000000000003",
+              "leftValue": "={{ $json.data.output?.url || $json.data.output?.media?.[0]?.url || '' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a1b2c3d4-1111-4000-8000-000000000012",
+      "name": "Has Output URL?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1040,
+        140
       ]
     },
     {
@@ -231,18 +270,6 @@
               "type": "array"
             },
             {
-              "id": "e1b2c3d4-5555-4000-8000-000000000005",
-              "name": "error_code",
-              "value": "={{ $json.data.error_code || '' }}",
-              "type": "string"
-            },
-            {
-              "id": "e1b2c3d4-5555-4000-8000-000000000006",
-              "name": "error_message",
-              "value": "={{ $json.data.error_message || '' }}",
-              "type": "string"
-            },
-            {
               "id": "e1b2c3d4-5555-4000-8000-000000000007",
               "name": "request_id",
               "value": "={{ $json.data.request_id || '' }}",
@@ -257,13 +284,72 @@
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
       "position": [
-        1040,
-        180
+        1300,
+        60
       ]
     },
     {
       "parameters": {
-        "errorMessage": "BeatAPI task did not finish after 120 polling attempts."
+        "errorMessage": "={{ 'BeatAPI task ' + ($json.data?.id || 'unknown') + ' succeeded without an output URL (request_id=' + ($json.data?.request_id || 'none') + ').' }}"
+      },
+      "id": "a1b2c3d4-1111-4000-8000-000000000013",
+      "name": "Missing Output URL",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        1300,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "d1b2c3d4-4444-4000-8000-000000000002",
+              "leftValue": "={{ $json.data.status }}",
+              "rightValue": "failed",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a1b2c3d4-1111-4000-8000-000000000014",
+      "name": "Task Failed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1040,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "errorMessage": "={{ 'BeatAPI task ' + ($json.data?.id || 'unknown') + ' failed: [' + ($json.data?.error_code || 'unknown_error') + '] ' + ($json.data?.error_message || 'Task failed.') + ' (request_id=' + ($json.data?.request_id || 'none') + ')' }}"
+      },
+      "id": "a1b2c3d4-1111-4000-8000-000000000015",
+      "name": "Task Failed Error",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        1300,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "errorMessage": "={{ 'BeatAPI task ' + ($('Create 120 Poll Attempts').first().json?.task_id || 'unknown') + ' did not finish after 120 polling attempts.' }}"
       },
       "id": "a1b2c3d4-1111-4000-8000-000000000011",
       "name": "Polling Timeout",
@@ -365,18 +451,54 @@
       "main": [
         [
           {
-            "node": "Task Finished?",
+            "node": "Task Succeeded?",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Task Finished?": {
+    "Task Succeeded?": {
+      "main": [
+        [
+          {
+            "node": "Has Output URL?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Task Failed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Output URL?": {
       "main": [
         [
           {
             "node": "Extract Output URL",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Missing Output URL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Task Failed?": {
+      "main": [
+        [
+          {
+            "node": "Task Failed Error",
             "type": "main",
             "index": 0
           }
@@ -396,7 +518,7 @@
     "executionOrder": "v1",
     "executionTimeout": 1800
   },
-  "versionId": "f1b2c3d4-6666-4000-8000-000000000001",
+  "versionId": "f1b2c3d4-6666-4000-8000-000000000002",
   "meta": {
     "templateCredsSetupCompleted": false
   },
