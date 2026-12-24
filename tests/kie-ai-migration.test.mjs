@@ -1067,7 +1067,7 @@ test("migration guide and n8n README document lifecycles, failover state machine
 	assert.match(guide, /https:\/\/beatapi\.io\/ru\/kie-ai-alternative/);
 	assert.match(guide, /https:\/\/beatapi\.io\/ja\/kie-ai-alternative/);
 	assert.match(guide, /https:\/\/beatapi\.io\/zh\/kie-ai-alternative/);
-	assert.match(guide, /https:\/\/docs\.beatapi\.io/);
+	assert.match(guide, /https:\/\/beatapi\.io\/docs\b/);
 
 	assert.match(n8nReadme, /Download raw file/);
 	assert.match(n8nReadme, /n8n import:workflow/);
