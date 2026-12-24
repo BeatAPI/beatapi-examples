@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://beatapi.io/"><strong>Explore BeatAPI</strong></a> ·
   <a href="https://beatapi.io/dashboard/apikeys">Create an API key</a> ·
-  <a href="https://docs.beatapi.io/">Docs</a> ·
+  <a href="https://beatapi.io/docs">Docs</a> ·
   <a href="#quick-start-discover-a-live-capability">Quick start</a>
 </p>
 
@@ -19,9 +19,9 @@ contracts without hiding the network flow.
 [![Verify examples](https://github.com/BeatAPI/beatapi-examples/actions/workflows/verify.yml/badge.svg)](https://github.com/BeatAPI/beatapi-examples/actions/workflows/verify.yml)
 
 [Website](https://beatapi.io/) ·
-[API documentation](https://docs.beatapi.io/) ·
+[API documentation](https://beatapi.io/docs) ·
 [Agent setup](https://beatapi.io/SKILL.md) ·
-[Realtime Video documentation](https://docs.beatapi.io/realtime-video) ·
+[Realtime Video documentation](https://beatapi.io/docs/realtime-api) ·
 [Music Video Playground](https://beatapi.io/music-video-api) ·
 [Ecommerce Video Playground](https://beatapi.io/ecommerce-video-api)
 
@@ -310,7 +310,7 @@ node examples/node/webhook-server.mjs
 - [Kie.ai to BeatAPI migration & serverless fallback guide](docs/migrations/kie-ai-to-beatapi.md)
 - [Postman](integrations/postman/README.md)
 - [Sanitized response fixtures](fixtures/)
-- [Production API reference](https://docs.beatapi.io/)
+- [Production API reference](https://beatapi.io/docs)
 
 ## API key safety
 

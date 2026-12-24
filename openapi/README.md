@@ -3,7 +3,7 @@
 [`beatapi.yaml`](./beatapi.yaml) is a byte-for-byte published copy of the
 canonical `docs/openapi.yaml` contract in the private BeatAPI service
 repository. The rendered production API reference is available at
-[docs.beatapi.io](https://docs.beatapi.io/).
+[docs.beatapi.io](https://beatapi.io/docs).
 
 From the normal desktop layout, synchronize and verify it with:
 

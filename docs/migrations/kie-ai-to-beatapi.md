@@ -197,8 +197,8 @@ All examples below use zero third-party runtime dependencies and read
 
 ## Reference links
 
-- API documentation: https://docs.beatapi.io
-- Webhook delivery & signing contract: https://docs.beatapi.io/webhooks
+- API documentation: https://beatapi.io/docs
+- Webhook delivery & signing contract: https://beatapi.io/docs/webhooks
 - Kie.ai comparison & model pricing reference:
   - English: https://beatapi.io/kie-ai-alternative
   - Russian: https://beatapi.io/ru/kie-ai-alternative
